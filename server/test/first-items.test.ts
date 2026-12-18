@@ -140,3 +140,43 @@ test('merge_anyway is an item action too', async () => {
   await waitFor('merged', () => state(item.id) === 'done');
   assert.ok(!hq.store.listEvents({ item_id: item.id }).some(e => e.type === 'item.merge_checks_failed'), 'no checks ran');
 });
+
+// ---- 2. checks the builder can change ----
+
+test('checkEdits finds the files the checks lean on, and nothing else', async () => {
+  const { checkEdits, describeCheckEdits } = await import('../src/engine/checks.ts');
+  const checks = ['npm run typecheck', 'node --test server/test/*.test.ts', 'bash scripts/check.sh'];
+  const changed = [
+    'server/src/engine/engine.ts', 'server/test/engine.test.ts', 'scripts/check.sh', 'package.json', 'desk/src/App.test.tsx',
+    'tests/fixtures/a.json', '.github/workflows/ci.yml', 'tsconfig.json', 'docs/API.md', 'pkg/thing_test.go', 'lib/test_x.py',
+  ];
+  const edits = checkEdits(checks, changed, p => p === 'package.json');
+  const paths = edits.map(e => e.path);
+  assert.deepEqual(paths, ['server/test/engine.test.ts', 'scripts/check.sh', 'package.json', 'desk/src/App.test.tsx', 'tests/fixtures/a.json', '.github/workflows/ci.yml', 'tsconfig.json', 'pkg/thing_test.go', 'lib/test_x.py']);
+  assert.match(edits[0].why, /checks name it: server\/test\/\*\.test\.ts/);
+  assert.deepEqual(checkEdits(checks, ['package.json'], () => false), [], 'a package.json whose scripts stayed the same is fine');
+  assert.equal(describeCheckEdits([]), '');
+  assert.match(describeCheckEdits(edits, 2), /^This change edits the tests the checks run: server\/test\/engine\.test\.ts .*, and 7 more\./);
+  const { reviewerPrompt } = await import('../src/engine/context.ts');
+  const it = hq.store.listItems({ limit: 1 })[0];
+  const run = { handoff: null } as unknown as import('../src/types.ts').Run;
+  assert.match(reviewerPrompt({ item: it, project: hq.store.getProject('demo')!, run, diffstat: '', patch: '', checks: '', money: false, checkEdits: describeCheckEdits(edits) }), /did a test change to fit the code/);
+});
+
+test('a change that edits what the checks run says so on the item and the merge card', async () => {
+  const item = engine.launch({ project_id: 'demo', teammate: 'mock', title: 'Touches the checked file', body: 'do it' });
+  const card = await waitFor('merge card', () => openCard(item.id, 'merge'));
+  assert.match(card.facts, /This change edits the tests the checks run: MOCK_NOTES\.md \(the checks name it: MOCK_NOTES\.md\)/);
+  assert.ok(hq.store.listNotes({ item_id: item.id }).some(n => n.kind === 'check' && /edits the tests the checks run/.test(n.body)));
+  const ev = hq.store.listEvents({ item_id: item.id }).filter(e => e.type === 'item.checks_edited');
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].importance, 'info', 'information, not a gate');
+  engine.itemAction(item.id, 'cancel');
+
+  const other = engine.launch({ project_id: 'strict', teammate: 'mock', title: 'Leaves the checks alone', body: 'mock:deny' });
+  await waitFor('unverified', () => openCard(other.id, 'unverified'));
+  engine.itemAction(other.id, 'merge');
+  const fail = await waitFor('checks-failed card', () => openCard(other.id, 'merge'));
+  assert.doesNotMatch(fail.facts, /edits the tests/);
+  engine.itemAction(other.id, 'cancel');
+});

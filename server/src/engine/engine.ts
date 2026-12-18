@@ -29,8 +29,8 @@ import { rememberPush } from './pushes.ts';
 import { Runner } from './runner.ts';
 import { Views, FINAL_STATES } from './views.ts';
 import * as git from './git.ts';
-import { runChecks, describeChecks, failureOutput } from './checks.ts';
-import type { ChecksOutcome } from './checks.ts';
+import { runChecks, describeChecks, failureOutput, checkEdits, describeCheckEdits } from './checks.ts';
+import type { ChecksOutcome, CheckEdit } from './checks.ts';
 import { plannerPrompt, parsePlan, normalizePlan, heuristicPlan } from './planner.ts';
 import type { Piece } from './planner.ts';
 import { contextPack, continuationPrompt, reviewerPrompt, parseVerdict, describeVerdict } from './context.ts';
@@ -851,6 +851,7 @@ export class Engine implements EngineApi {
     let item = this.set(itemId, { state: 'checking' });
     const project = this.project(item.project_id);
     this.emit(item, 'item.checking', `Checking #${item.id}${project.checks.length ? `: ${project.checks.join(' && ')}` : ''}`, 'info');
+    this.noteCheckEdits(item, project);
     const review = this.reviewWanted(item, run) ? this.review(item, run) : Promise.resolve(null);
     const checks = await this.projectChecks(project, item.worktree!);
     item = this.item(itemId);
@@ -897,7 +898,7 @@ export class Engine implements EngineApi {
         if (!(await this.waitOutLimit(t.id, item.id, ['checking']))) return null;
         const started = this.runner.start({
           item, project, teammate: t, role: 'reviewer', model: money ? cfg.money_model : cfg.model, effort: money ? cfg.money_effort : cfg.effort,
-          prompt: reviewerPrompt({ item, project, run, diffstat: stat?.summary ?? '', patch: git.patch(project.repo_path!, range), checks: '', money }),
+          prompt: reviewerPrompt({ item, project, run, diffstat: stat?.summary ?? '', patch: git.patch(project.repo_path!, range), checks: '', money, checkEdits: describeCheckEdits(this.checkEditsFor(item, project)) }),
           system: loadPrompt('reviewer', this.opts.promptsDir), cwd: item.worktree, teamTools: false,
         });
         ({ run: r, result } = await started.done);
@@ -938,6 +939,7 @@ export class Engine implements EngineApi {
       h?.did ? `What changed: ${line(h.did, 500)}` : '',
       stat ? `Diff: ${stat.summary}` : '',
       `Checks: ${checks.results.length ? `${checks.results.length} passed` : checks.note ?? 'none'}`,
+      describeCheckEdits(this.kv<CheckEdit[]>(`checkedits:${item.id}`) ?? []),
       verdict ? describeVerdict(verdict) : this.reviewWanted(item, run) ? 'Reviewer: no verdict' : 'No review (the teammate judged it not needed)',
       h?.unsure && !/^nothing\.?$/i.test(h.unsure.trim()) ? `Unsure about: ${line(h.unsure, 300)}` : '',
       item.outside_text ? 'Built from text that came from outside the team, so you merge it.' : '',
@@ -1065,7 +1067,8 @@ export class Engine implements EngineApi {
         `Failed: ${bad.cmd} (exit ${bad.exit ?? 'none'}, ${bad.seconds}s)`,
         `Last lines:\n${lastLines(bad.output_tail, 12)}`,
         'It was unverified because steps were refused during the run, so these checks are the only proof it works.',
-      ].join('\n'),
+        describeCheckEdits(this.checkEditsFor(fresh, project)),
+      ].filter(Boolean).join('\n'),
       options: [
         { key: 'fix', label: 'Send it back to fix', effect: 'the failing output goes to the same session' },
         { key: 'merge_anyway', label: 'Merge anyway', effect: `merges into ${project.default_branch} without passing checks` },
@@ -1074,6 +1077,35 @@ export class Engine implements EngineApi {
       default_key: null, risk: cardRisk(item.risks), group_key: 'merge', data: { failure: output },
     });
     return false;
+  }
+
+  // The changed files the checks lean on (tests, their config, CI, package.json scripts).
+  private checkEditsFor(item: Item, project: Project): CheckEdit[] {
+    if (!item.branch || !git.isRepo(project.repo_path)) return [];
+    const repo = project.repo_path;
+    const names = git.gitSync(repo, ['diff', '--name-only', '--no-renames', `${project.default_branch}...${item.branch}`]);
+    if (!names) return [];
+    const base = git.gitSync(repo, ['merge-base', project.default_branch, item.branch])?.trim();
+    const scripts = (rev: string | undefined, path: string): string | null => {
+      if (!rev) return null;
+      const text = git.gitSync(repo, ['show', `${rev}:${path}`]);
+      if (text === null) return null;
+      try { return JSON.stringify((JSON.parse(text) as { scripts?: unknown }).scripts ?? null); } catch { return 'unreadable'; }
+    };
+    return checkEdits(project.checks, names.split('\n').filter(Boolean), path => scripts(base, path) !== scripts(item.branch!, path));
+  }
+
+  // Said once per change on the item (a retry that touches the same files doesn't repeat it).
+  private noteCheckEdits(item: Item, project: Project): void {
+    const edits = this.checkEditsFor(item, project);
+    const before = this.hq.store.getKv(`checkedits:${item.id}`) ?? '';
+    const now = edits.length ? JSON.stringify(edits) : '';
+    if (now === before) return;
+    this.hq.store.setKv(`checkedits:${item.id}`, now);
+    if (!edits.length) return;
+    const text = describeCheckEdits(edits);
+    this.note(item, null, 'check', text);
+    this.emit(item, 'item.checks_edited', `#${item.id} edits the tests its checks run (${edits.length} file${edits.length === 1 ? '' : 's'})`, 'info', { files: edits });
   }
 
   // A project's checks in a worktree.
