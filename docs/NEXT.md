@@ -1,10 +1,10 @@
 # Where things stand, and what's next
 
-Written Dec 18, 2026, the night the first version was built, and updated after the first round of fixes the same day. Treat the "not tried live" list as your first morning's to-do. A lot of it only shows up once real tools run on the real server.
+Written Dec 18, 2026, the night the first version was built, and updated after the first two rounds of fixes the same day. Treat the "not tried live" list as your first morning's to-do. A lot of it only shows up once real tools run on the real server.
 
 ## Works and was tested
 
-82 automated tests pass (`npm test`), and the typecheck is clean. They run the real engine, real git and real HTTP against the practice teammate. Covered:
+129 automated tests run (`npm test`): 126 pass and 3 are marked to-do (known gaps the scenario tests write down), and the typecheck is clean. They run the real engine, real git and real HTTP against the practice teammate. Covered:
 
 - **The whole loop:** ask → plan card → go → run → checks → merge card → merge → undo, both inside the engine and over HTTP.
 - **Plans** start by themselves after the timer, but risky plans never do. Questions go to someone who can answer them.
@@ -20,6 +20,12 @@ Written Dec 18, 2026, the night the first version was built, and updated after t
 - **A missing repo** makes code work wait, instead of turning into an answer.
 - **Teammates as their own user (the runner),** against a fake `sudo` that records how it's called and behaves like sudo without a terminal: the exact command shape (`sudo -n -u hq-runner --preserve-env=<names> -- <absolute bin> …`), the CLI seeing exactly the variables the box passes (plus the runner's own `HOME`, `USER`, `LOGNAME`) with no value on the command line, Stop and the wall clock reaching what the CLI started (through `pkill` as the runner; without it the test fails), sudo turning a run away becoming a hold instead of a failure, the self-check, and a failed self-check holding work with one alarm until Resume after the fix, then the practice teammate committing through sudo. The box's file modes (`hq.db` 0600, `data/` 0710, run logs 0600, worktrees group-writable, git hooks not) are checked too. All of it as one user in a container: no real sudo, no second user.
 - **A merge that can't happen** brings its card back.
+- **Merge on unverified work** runs the checks first and merges only on a pass. A fail opens a card with the failing output and three choices (fix it, merge anyway, look first). "Merge anyway" is its own action, never a default.
+- **Edits to the checks:** a diff that touches the test files, the files the check commands name, CI config or the `package.json` scripts is noted on the item, on the timeline, on the merge card, and in the reviewer's prompt. Information, not a gate.
+- **Nightly backup** of `hq.db` at the settings time, kept 14 deep, with one alarm when it fails and a timeline line when it works; also on demand (the `backup` control action, or `node scripts/backup.ts`).
+- **The planner picks the project** when the ask names none. The plan card says "In X:" and why, offers up to four other projects to move it to, and says plainly when it was only a guess.
+- **Checks as the runner,** against the fake `sudo`: same results, a refusal holds the checks (no fail) until the runner is cleared.
+- **The weekly look:** one card a week with what the planner (or, without one, a plain count) would change about who does what. Approve stores it as guidance the planner reads on every plan; skip changes nothing.
 - **A quiet teammate** raises an alarm, gets stopped and retried, then waits for you.
 - **After a restart,** interrupted work continues warm.
 - **Desk API:** login cookie, rate limit, dev mode, decisions one by one and in batches, projects, settings that never show secrets, the live event stream with replay.
@@ -50,18 +56,17 @@ These are written to the docs and the code's best reading, but nobody has run th
 - **Claude's sign-in messages.** The words the box reads as "not signed in" come from Claude Code's known messages ("Invalid API key · Please run /login", 401s); an expired `setup-token` on the server hasn't been seen yet.
 - **Failed-auth limits behind Funnel.** They count by the last `X-Forwarded-For` entry the proxy adds; not yet watched on a live Funnel.
 - **GitHub:** the deploy key push and a real webhook delivery.
-- **The runner (`hq-runner`) on the real server.** `install.sh --runner` has only been syntax-checked (`bash -n`; its sudoers text passes `visudo -c`). Still to see live: that sudo takes `--preserve-env=<list>` with `SETENV` and keeps `PATH` (or replaces it with its `secure_path`, which is fine for absolute paths); that the box's group changes take after the restart; that Claude Code as `hq-runner` commits in a worktree (shared git objects, `safe.directory`) and the box then cleans the worktree up (the `umask` rule); that Stop reaches a real Claude's subprocesses through real sudo; that the systemd drop-in really lets sudo run. First check: turn it on, restart, check the timeline shows no `runner.unavailable` alarm, then run one small item and read its Ran as ("as hq-runner").
+- **The runner (`hq-runner`) on the real server.** `install.sh --runner` has only been syntax-checked (`bash -n`; its sudoers text passes `visudo -c`). Still to see live: that sudo takes `--preserve-env=<list>` with `SETENV` and keeps `PATH` (or replaces it with its `secure_path`, which is fine for absolute paths); that the box's group changes take after the restart; that Claude Code as `hq-runner` commits in a worktree (shared git objects, `safe.directory`) and the box then cleans the worktree up (the `umask` rule); that Stop reaches a real Claude's subprocesses through real sudo; that the systemd drop-in really lets sudo run. First check: turn it on, restart, check the timeline shows no `runner.unavailable` alarm, then run one small item and read its Ran as ("as hq-runner"). Then watch that item's checks run: they go through `/bin/bash` as `hq-runner` (the sudoers line now names it), so the project's tools (`node`, `npm`, caches in the runner's home) have to work for that user too.
+- **The nightly backup on the server:** that the first one lands in `data/backups/` at 03:30 in the settings time zone, and that a restore from it (SETUP, "Backups") brings the box back.
 
 ## Not built yet
 
 From the plan, not in the code:
 
 - **Claude cloud sessions** as a place to launch work. Every Claude run is local Claude Code on the box.
-- **Checks as the runner.** With the runner on, teammates can't read `.env`, but the checks still run as `hq` in the worktree a teammate wrote, so a changed test script (or a hook a repo points at from its own files) could read it when the box runs it. Running the checks as `hq-runner` too, or in a container per run with an outbound allowlist, would close that. (SETUP, "Teammates and the box's secrets".)
-- **Checks the builder can't edit.** Checks run in the builder's own worktree, so a run could change a test to pass it. Hidden or protected tests and a secret scan aren't built either.
-- **Nightly backups** of `hq.db`. It's one command (SETUP has it), but nothing runs it.
+- **Checks in a container** with an outbound allowlist. The checks now run as `hq-runner` when the runner is on, so they can't read `.env`, but they still have the network and the runner's own caches.
+- **Checks the builder can't edit.** A diff that touches the checks is now pointed out (on the item, the merge card and to the reviewer), but the checks still run the builder's copy. Hidden or protected tests and a secret scan aren't built.
 - **Canary reruns** that replay old work to catch a teammate getting worse.
-- **Weekly routing proposals.** The record reaches the planner as a digest every plan, but nothing writes "here's what I'd change about who does what" for you to approve.
 - **Learning your taste** from what you merge, undo and ask to change.
 - **A usage meter** that reads Claude's and Grok's remaining usage ahead of time. Today the box only reacts when a run hits a limit.
 - **OAuth for `/mcp`.** It's bearer tokens.
@@ -75,20 +80,8 @@ From the plan, not in the code:
 
 Paste these into the command bar once the practice run works and Claude is on. They're about the box itself, so the team improves its own home. Most go to the `hq` project.
 
-1. **Merge on an unverified item should run the checks first.** The desk's Merge button works on unverified items, which skips the checks. In that case, run the project's checks first and only merge if they pass; tell me if they don't.
+1. **Read Grok Build's real output.** The Grok CLI adapter guesses at the output format. Run one small real task through Grok Build on the server, save its raw output as a test fixture, and fix the parser and "Ran as" so the "not yet verified" warning goes away for real.
 
-2. **Checks the builder can't quietly change.** Checks run in the builder's own worktree, so a run can edit a test to make it pass. Run the checks against the project's own copy of its test files (or flag any diff that touches them) so a pass means what it says. Keep it simple and explain the choice in the handoff.
+2. **Know the usage limits before hitting them.** Today the box only finds out about a usage limit when a run stops. Look into whether Claude Code and Grok expose remaining usage. If they do, show it on Home and let the planner see it, so big work doesn't start right before a wall.
 
-3. **Nightly backup.** Copy `hq.db` once a night with SQLite's backup command into `data/backups/`, keep the last 14, and raise an alarm if a backup fails. A systemd timer next to the watchdog is fine. Tell me how to restore from one.
-
-4. **Read Grok Build's real output.** The Grok CLI adapter guesses at the output format. Run one small real task through Grok Build on the server, save its raw output as a test fixture, and fix the parser and "Ran as" so the "not yet verified" warning goes away for real.
-
-5. **Know the usage limits before hitting them.** Today the box only finds out about a usage limit when a run stops. Look into whether Claude Code and Grok expose remaining usage. If they do, show it on Home and let the planner see it, so big work doesn't start right before a wall.
-
-6. **A weekly look at who does what.** Once a week, read the team record and write me one card: what you'd change about who gets which kind of work, at which model and effort, and why, with the numbers. I approve or skip it. Nothing changes without my answer.
-
-7. **Say which project an ask went to.** When I don't name a project, the ask goes to the most recently active one, which may not be what I meant. Have the planner pick the project from the words and the briefs, and say on the plan card which one it chose so I can catch it.
-
-8. **Run the checks as the runner too.** With the runner on, teammates can't read `.env`, but the box still runs the checks as `hq` in the worktree they wrote. Run them as `hq-runner` (through the same sudo rule, or a small wrapper it allows) so a changed test can't read the box's secrets, keep what the checks report the same, and tell me what changes on the server.
-
-Already done from the first list: rebuilding the desk on restart, the Settings page path and pause text, `hq.settings.json` in `.gitignore`, a fresh count when a teammate wakes a failed item, the project-notes team tool, failed-auth rate limits on the public doors, recognising the box's own pushes without `bot_login`, and teammates as their own user (`runner`, built but not yet tried live).
+Already done from the first list: rebuilding the desk on restart, the Settings page path and pause text, `hq.settings.json` in `.gitignore`, a fresh count when a teammate wakes a failed item, the project-notes team tool, failed-auth rate limits on the public doors, recognising the box's own pushes without `bot_login`, and teammates as their own user (`runner`, built but not yet tried live). From the second list: merge on unverified work runs the checks, edits to the checks are pointed out, the nightly backup, the planner picking the project, the checks as the runner (not yet tried live), and the weekly look at who does what.
