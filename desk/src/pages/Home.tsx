@@ -41,6 +41,7 @@ export function Home() {
 
   return (
     <div className="home" ref={rootRef} data-rows>
+      <Greeting board={board} now={now} />
       <ControlBanner board={board} />
       <TeamHint />
       <SinceBanner />
@@ -66,6 +67,27 @@ export function Home() {
         </aside>
       </div>
     </div>
+  );
+}
+
+// One line on top: hello, and the company in a sentence.
+function Greeting({ board, now }: { board: Board; now: number }) {
+  const { settings } = useLive();
+  const name = settings?.settings.owner_name;
+  const h = new Date(now).getHours();
+  const hello = h < 5 ? 'Late night' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+  const needs = board.needs_you.length;
+  const parts = [
+    needs ? `${plural(needs, 'decision')} for you` : 'nothing needs you',
+    board.moving.length ? `${board.moving.length} moving` : 'nothing moving',
+    board.stuck.length ? `${board.stuck.length} stuck` : '',
+    board.done_today.length ? `${board.done_today.length} done today` : '',
+  ].filter(Boolean);
+  return (
+    <header className="greeting">
+      <h1>{hello}{name ? `, ${name}` : ''}.</h1>
+      <p className="muted">{parts.join(' · ')}{needs === 0 && !board.stuck.length ? '. Let it go; the team has it.' : '.'}</p>
+    </header>
   );
 }
 

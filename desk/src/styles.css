@@ -352,6 +352,10 @@ input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; accent-color:
 .since .alarms li { color: var(--red); }
 
 /* ---------- home ---------- */
+.greeting { margin: 0 0 var(--s-5); }
+.greeting h1 { font-size: var(--t-xl); font-weight: 600; letter-spacing: -.02em; }
+.greeting p { margin: .2rem 0 0; font-size: var(--t-base); }
+@media (max-width: 860px) { .greeting { margin-bottom: var(--s-4); } .greeting h1 { font-size: var(--t-lg); } }
 .home-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 1.75rem; align-items: start; }
 .decisions { display: flex; flex-direction: column; gap: .8rem; }
 .decisions.nested { margin-top: .8rem; }
@@ -363,6 +367,7 @@ input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; accent-color:
 }
 .decision:hover { border-color: color-mix(in srgb, var(--accent) 34%, var(--border)); }
 @keyframes rise { from { opacity: 0; transform: translateY(4px); } }
+.decision-leaving { opacity: 0; transform: translateX(14px) scale(.99); transition: opacity .17s var(--ease), transform .17s var(--ease); pointer-events: none; }
 .risk-edge-public { border-left-color: var(--blue); }
 .risk-edge-money { border-left-color: var(--green); }
 .risk-edge-irreversible { border-left-color: var(--red); }

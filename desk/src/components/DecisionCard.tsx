@@ -32,6 +32,12 @@ export function useAnswer() {
   }, [setBoard, refreshBoard, toast]);
 }
 
+// A short beat for the leaving animation; none when motion is reduced.
+function settle(): Promise<void> {
+  const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return reduced ? Promise.resolve() : new Promise(r => setTimeout(r, 170));
+}
+
 export function shorten(s: string, n: number): string {
   return s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s;
 }
@@ -49,6 +55,7 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
 
   const act = async (key: string) => {
     setBusy(key);
+    await settle();  // the card eases out first, so the answer is felt, not just gone
     const ok = await answer(d, key, note.trim() || undefined);
     if (!ok) setBusy(null);
   };
@@ -69,7 +76,7 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
 
   return (
     <article
-      className={`decision${big ? ' decision-big' : ''} risk-edge-${d.risk}`}
+      className={`decision${big ? ' decision-big' : ''} risk-edge-${d.risk}${busy ? ' decision-leaving' : ''}`}
       aria-label={d.question}
       tabIndex={row ? 0 : undefined}
       data-row={row ? '' : undefined}
