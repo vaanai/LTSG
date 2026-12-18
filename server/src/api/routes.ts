@@ -13,7 +13,7 @@ import { checkOwnerToken, setSessionCookie, clearSessionCookie, RateLimiter, cal
 import { streamHandler } from './sse.ts';
 
 export const ITEM_ACTIONS: readonly ItemAction[] = ['merge', 'merge_anyway', 'changes', 'undo', 'retry', 'cancel', 'reply', 'raise', 'lower', 'stop'];
-export const CONTROL_ACTIONS: readonly ControlAction[] = ['pause', 'resume', 'quiet', 'normal', 'restart'];
+export const CONTROL_ACTIONS: readonly ControlAction[] = ['pause', 'resume', 'quiet', 'normal', 'restart', 'backup'];
 const ITEM_STATES = ['new', 'planning', 'waiting_owner', 'queued', 'running', 'checking', 'review', 'done', 'failed', 'unverified', 'stuck', 'cancelled', 'undone'];
 const AWAY_GAP_MS = 30 * 60_000;
 const SLUG = /^[a-z0-9][a-z0-9_-]{0,39}$/;
@@ -218,6 +218,12 @@ export function ownerRouter(hq: Hq, engine: EngineApi): Router {
   r.get('/api/stream', ctx => streamHandler(hq, ctx));
 
   r.get('/api/settings', () => ({ settings, secrets_set: secretsSet(hq) }));
+
+  // hq.db backups on disk, newest first. POST /api/control {action: "backup"} takes one now.
+  r.get('/api/backups', () => {
+    if (!engine.backups) throw new HttpError(404, 'backups are not available');
+    return engine.backups();
+  });
 
   return r;
 }

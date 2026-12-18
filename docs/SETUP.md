@@ -501,10 +501,41 @@ For this to work, the two users share a group, `hq-work`. When the runner is on,
 | `/srv/hq/app/data/runs/<id>/` | Each run's raw output log and its team-tools config. |
 | `/srv/hq/app/data/worktrees/` | Each item's own git worktree while it's being worked on. |
 | `/srv/hq/app/data/desk-build.json` | How the last desk rebuild before start went. |
+| `/srv/hq/app/data/backups/` | The nightly copies of `hq.db`, the newest 14 (only `hq` can read them). |
 | `/srv/hq/repo` | The team's copy of this repo (the `hq` project). |
 | `/srv/hq/play` | The practice Playground repo. |
 | `/home/hq/.claude` | Claude Code's settings and sessions for the `hq` user. |
 | `/home/hq-runner/.claude` | With the runner on: Claude Code's settings, plugins and sessions for teammate runs. |
 | `/etc/sudoers.d/hq-runner` | With the runner on: what `hq` may start as `hq-runner`. |
 
-Back up `data/hq.db` while the box runs with `sqlite3 /srv/hq/app/data/hq.db ".backup /somewhere/hq.db"`. Nightly backups aren't built yet.
+## Backups
+
+**The box backs itself up.** Once a day at 03:30 in your time zone (or as soon after as it's up), it copies `data/hq.db` with SQLite's own online backup into `data/backups/hq-YYYY-MM-DD.db`, checks the copy opens and reads, and keeps the newest 14. Each one shows on the timeline as `backup.done` ("Backed up the box's memory to hq-2026-12-18.db (2.1 MB, 340 items)"). If one fails you get **one** alarm that day (`backup.failed`, also on Telegram) with what went wrong; nothing else is affected, and it tries again an hour later. Change it in settings:
+
+```json
+"backup": { "enabled": true, "time": "03:30", "keep": 14, "dir": "" }
+```
+
+`dir` is where they go (`""` means `data/backups`; a relative path is inside `data/`). Each copy is one plain file, `0600`, in a `0700` folder.
+
+**One now:** the desk's control `{"action": "backup"}` (`POST /api/control`), or on the server:
+
+```sh
+cd /srv/hq/app && sudo -u hq node --disable-warning=ExperimentalWarning scripts/backup.ts
+```
+
+Both are named with the time (`hq-2026-12-18-101500.db`), so they never replace the night's. `GET /api/backups` lists what's there.
+
+**Off the box.** These copies sit on the same disk as the box. For a disk that dies, copy the folder somewhere else now and then, for example a nightly `rsync -a /srv/hq/app/data/backups/ you@elsewhere:hq-backups/`.
+
+**Restoring one.** The box must be stopped, and the write-ahead files must go with the old database, or SQLite would replay them over the copy:
+
+```sh
+sudo systemctl stop hq
+cd /srv/hq/app/data
+sudo -u hq mkdir -p before-restore && sudo -u hq mv hq.db hq.db-wal hq.db-shm before-restore/ 2>/dev/null
+sudo -u hq cp backups/hq-2026-12-18.db hq.db && sudo -u hq chmod 600 hq.db
+sudo systemctl start hq
+```
+
+Everything after that backup is gone from the box's memory (items, cards, the record), but not from git: merges are in the repos. Work that was running when the copy was taken picks up as after any restart. Once you're happy, delete `before-restore/`.

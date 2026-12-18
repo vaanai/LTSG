@@ -180,3 +180,63 @@ test('a change that edits what the checks run says so on the item and the merge 
   assert.doesNotMatch(fail.facts, /edits the tests/);
   engine.itemAction(other.id, 'cancel');
 });
+
+// ---- 3. nightly backup ----
+
+test('the box backs up hq.db once a day at the set time, keeps the newest ones, and says so', async () => {
+  const { utimesSync, writeFileSync: write } = await import('node:fs');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { localClock } = await import('../src/engine/util.ts');
+  const dirB = join(hq.settings.data_dir, 'backups');
+  mkdirSync(dirB, { recursive: true });
+  // Sixteen older backups, oldest first.
+  for (let i = 0; i < 16; i++) {
+    const f = join(dirB, `hq-2026-11-${String(i + 1).padStart(2, '0')}.db`);
+    write(f, 'old');
+    const t = new Date(Date.UTC(2026, 10, i + 1)).getTime() / 1000;
+    utimesSync(f, t, t);
+  }
+  hq.store.setKv('backup:last_day', '');
+  hq.settings.backup = { enabled: true, time: '00:00', keep: 14, dir: '' };
+  const ev = await waitFor('backup.done', () => hq.store.listEvents({ limit: 500 }).find(e => e.type === 'backup.done'));
+  const day = localClock(hq.settings.timezone).day;
+  assert.equal(ev.importance, 'info');
+  assert.match(ev.summary, new RegExp(`Backed up the box's memory to hq-${day}\\.db \\(\\d+ KB, \\d+ items\\); keeping the newest 14`));
+  assert.equal(hq.store.getKv('backup:last_day'), day);
+  const files = readdirSync(dirB).filter(f => f.endsWith('.db')).sort();
+  assert.equal(files.length, 14, 'only the newest 14 are kept');
+  assert.ok(files.includes(`hq-${day}.db`));
+  assert.ok(!files.includes('hq-2026-11-01.db') && !files.includes('hq-2026-11-03.db'), 'the oldest went');
+  const copy = new DatabaseSync(join(dirB, `hq-${day}.db`), { readOnly: true });
+  assert.ok(Number((copy.prepare('SELECT COUNT(*) AS n FROM items').get() as { n: number }).n) > 0, 'a real, readable copy');
+  copy.close();
+  // Once a day: the next ticks don't take another.
+  await new Promise(r => setTimeout(r, 1200));
+  assert.equal(hq.store.listEvents({ limit: 500 }).filter(e => e.type === 'backup.done').length, 1);
+
+  // One he asks for is named with the time, so it never replaces the night's.
+  engine.control('backup', 'desk');
+  await waitFor('second backup', () => hq.store.listEvents({ limit: 500 }).filter(e => e.type === 'backup.done').length === 2);
+  assert.ok(readdirSync(dirB).some(f => new RegExp(`^hq-${day}-\\d{6}\\.db$`).test(f)));
+  assert.equal(engine.backups().backups.length, 14);
+});
+
+test('a failed backup raises one alarm a day and tries again later', async () => {
+  const { writeFileSync: write } = await import('node:fs');
+  const blocker = join(dir, 'not-a-folder');
+  write(blocker, 'x');
+  hq.store.setKv('backup:last_day', '');
+  hq.store.setKv('backup:alarmed_day', '');
+  hq.settings.backup = { enabled: true, time: '00:00', keep: 14, dir: blocker };
+  const ev = await waitFor('backup.failed', () => hq.store.listEvents({ limit: 500 }).find(e => e.type === 'backup.failed'));
+  assert.equal(ev.importance, 'alarm');
+  assert.match(ev.summary, /The backup of hq\.db didn't work: .*Nothing else is affected; the box tries again in an hour\./);
+  await new Promise(r => setTimeout(r, 1200));
+  assert.equal(hq.store.listEvents({ limit: 500 }).filter(e => e.type === 'backup.failed').length, 1, 'not again on the next tick');
+  // Back to a folder that works: the next try says it works again.
+  hq.settings.backup = { enabled: true, time: '00:00', keep: 14, dir: '' };
+  hq.store.setKv('backup:failed_at', new Date(Date.now() - 2 * 3600_000).toISOString());
+  const ok = await waitFor('backup works again', () => hq.store.listEvents({ limit: 500 }).filter(e => e.type === 'backup.done').find(e => /working again/.test(e.summary)));
+  assert.equal(ok.importance, 'info');
+  hq.settings.backup = { enabled: false, time: '03:30', keep: 14, dir: '' };
+});

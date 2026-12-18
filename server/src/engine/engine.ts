@@ -6,7 +6,7 @@
 // money, posting in his name, secrets, irreversible deletes. Everything else
 // is the team's judgment, and what happened is recorded so they can learn.
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Hq } from './hq.ts';
 import { log } from './hq.ts';
 import { ROOT } from '../config.ts';
@@ -35,8 +35,10 @@ import { plannerPrompt, parsePlan, normalizePlan, heuristicPlan } from './planne
 import type { Piece } from './planner.ts';
 import { contextPack, continuationPrompt, reviewerPrompt, parseVerdict, describeVerdict } from './context.ts';
 import type { Verdict } from './context.ts';
+import { backupDb, listBackups, sizeWords } from './backup.ts';
+import type { BackupResult } from './backup.ts';
 import {
-  EngineError, loadPrompt, line, tail, teammate, startable, firstBuilder, otherVendor, strongerEffort, atLeast,
+  EngineError, loadPrompt, line, localClock, clockTime, tail, teammate, startable, firstBuilder, otherVendor, strongerEffort, atLeast,
   isRisky, cardRisk, RISKY,
 } from './util.ts';
 
@@ -89,6 +91,7 @@ export class Engine implements EngineApi {
   private merging = new Set<number>();           // items with a merge in flight
   private undoing = new Set<number>();           // items with an undo in flight
   private runnerChecking = new Set<string>();    // runner users whose self-check is under way
+  private backingUp: Promise<BackupResult | null> | null = null;
   private unsubscribe: (() => void) | null = null;
   ops: TeamOps;
 
@@ -173,6 +176,7 @@ export class Engine implements EngineApi {
       ['repos', () => this.checkRepos()],
       ['runner', () => this.recheckRunners()],
       ['heartbeat', () => this.heartbeat()],
+      ['backup', () => this.nightlyBackup()],
       ['waiting', () => this.waitingLong()],
       ['rescue', () => this.rescue()],
       ['planning', () => this.planWaiting()],
@@ -1774,9 +1778,75 @@ export class Engine implements EngineApi {
       case 'quiet': store.setKv('quiet', '1'); say('box.quiet', 'Quiet mode: only alarms and cards reach you', 'info'); break;
       case 'normal': store.setKv('quiet', '0'); say('box.normal', 'Back to normal updates', 'info'); break;
       case 'restart': say('box.restarting', 'Restarting the box', 'notable'); requestRestart(`restart asked for by ${via}`); break;
+      case 'backup': void this.backupNow(via); break;
       default: throw new EngineError(400, `unknown control ${String(action)}`);
     }
     return { paused: store.getKv('paused') === '1', quiet: store.getKv('quiet') === '1' };
+  }
+
+  // ================= backups =================
+
+  private backupDir(): string {
+    const dir = this.hq.settings.backup?.dir;
+    return dir ? resolve(this.hq.settings.data_dir, dir) : join(this.hq.settings.data_dir, 'backups');
+  }
+
+  // Once a day, at the set time in his time zone, or as soon after it as the box is up.
+  // A failed one is tried again an hour later; he hears about it once that day.
+  private nightlyBackup(): void {
+    const cfg = this.hq.settings.backup;
+    if (!cfg?.enabled || this.backingUp) return;
+    const { store } = this.hq;
+    const now = localClock(this.hq.settings.timezone);
+    if (now.hm < (clockTime(cfg.time) ?? '03:30') || store.getKv('backup:last_day') === now.day) return;
+    const failed = store.getKv('backup:failed_at');
+    if (failed && Date.now() - Date.parse(failed) < 3600_000) return;
+    void this.backupNow('box', now.day);
+  }
+
+  // `day` names a scheduled backup (hq-<day>.db); one he asks for also gets the time, so it never replaces the night's.
+  backupNow(via: string, day?: string): Promise<BackupResult | null> {
+    if (this.backingUp) return this.backingUp;
+    const { store, settings } = this.hq;
+    const clock = localClock(settings.timezone);
+    const stamp = new Date().toISOString().slice(11, 19).replace(/:/g, '');
+    const name = day ? `hq-${day}.db` : `hq-${clock.day}-${stamp}.db`;
+    const keep = Math.max(1, Math.round(settings.backup?.keep ?? 14));
+    const dir = this.backupDir();
+    this.backingUp = backupDb(store.db, dir, name, keep).then(r => {
+      if (day) store.setKv('backup:last_day', day);
+      const recovered = !!store.getKv('backup:failed_at');
+      store.setKv('backup:failed_at', '');
+      store.setKv('backup:last', JSON.stringify({ name, at: new Date().toISOString(), bytes: r.bytes }));
+      this.hq.bus.emit({
+        type: 'backup.done', importance: 'info', actor: via,
+        summary: `Backed up the box's memory to ${name} (${sizeWords(r.bytes)}, ${r.items} items)${recovered ? ', working again after the last one failed' : ''}; keeping the newest ${keep}`,
+        data: { path: r.path, bytes: r.bytes, items: r.items, removed: r.removed, scheduled: !!day },
+      });
+      return r;
+    }, (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      log('error', 'backup failed', err);
+      store.setKv('backup:failed_at', new Date().toISOString());
+      // Scheduled ones alarm once a day; one he asked for always answers him.
+      const alarmed = day && store.getKv('backup:alarmed_day') === day;
+      if (day) store.setKv('backup:alarmed_day', day);
+      this.hq.bus.emit({
+        type: 'backup.failed', importance: alarmed ? 'notable' : 'alarm', actor: via,
+        summary: `The backup of hq.db didn't work: ${line(msg, 200)}. Nothing else is affected${day ? '; the box tries again in an hour' : ''}.`,
+        data: { error: msg, dir, scheduled: !!day },
+      });
+      return null;
+    }).finally(() => { this.backingUp = null; });
+    return this.backingUp;
+  }
+
+  backups(): { dir: string; time: string; enabled: boolean; keep: number; backups: { name: string; bytes: number; at: string }[]; failed_at: string | null } {
+    const cfg = this.hq.settings.backup;
+    return {
+      dir: this.backupDir(), enabled: !!cfg?.enabled, time: clockTime(cfg?.time) ?? '03:30', keep: cfg?.keep ?? 14,
+      backups: listBackups(this.backupDir()), failed_at: this.hq.store.getKv('backup:failed_at') || null,
+    };
   }
 
   // Someone pushed to main outside the box: offer to undo it.

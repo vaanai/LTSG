@@ -2,7 +2,7 @@
 // phone, so every reply carries a short plain `text` it can read out as is:
 // numbered choices and a desk link, nothing else.
 import type { Hq } from '../engine/hq.ts';
-import type { EngineApi, SinceView } from '../engine/contract.ts';
+import type { EngineApi, SinceView, ControlAction } from '../engine/contract.ts';
 import type { Decision, Item } from '../types.ts';
 import { Router, HttpError, asObject, str, optStr, optInt, oneOf } from './router.ts';
 import { CONTROL_ACTIONS, optProject, sinceTs } from './routes.ts';
@@ -70,13 +70,15 @@ export function botRouter(hq: Hq, engine: EngineApi): Router {
   r.post('/api/bot/control', ctx => {
     const action = oneOf(asObject(ctx.body), 'action', CONTROL_ACTIONS);
     const out = engine.control(action, 'grokbot');
-    const text = {
+    const words: Record<ControlAction, string> = {
       pause: 'Paused. Nothing new starts until you say resume.',
       resume: 'Resumed. The team is working again.',
       quiet: 'Quiet mode on. Only things that need you and alarms will come through.',
       normal: 'Quiet mode off.',
       restart: 'Restarting the box. Back in a few seconds.',
-    }[action];
+      backup: 'Backing up the box now. You will hear if it fails.',
+    };
+    const text = words[action];
     return { ...out, text };
   });
 

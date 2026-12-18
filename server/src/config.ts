@@ -71,6 +71,9 @@ export interface Settings {
   // label: issues with this label become work. repos: "owner/name" -> project id when the remote doesn't say.
   github: { enabled: boolean; bot_login?: string; label?: string; repos?: Record<string, string> };
   runner: RunnerSettings;
+  // The box copies hq.db once a day at `time` (the owner's time zone) into `dir`
+  // ("" = <data_dir>/backups), keeping the newest `keep`.
+  backup: { enabled: boolean; time: string; keep: number; dir: string };
   teammates: TeammateConfig[];
   // Projects added on first start. After that the desk owns them (see seedProjects in main.ts).
   projects?: (Partial<Project> & { id: string; name: string })[];
@@ -132,6 +135,7 @@ export const DEFAULT_SETTINGS: Settings = {
   alarm: { telegram: true, heartbeat_minutes: 10 },
   github: { enabled: false, bot_login: '', label: 'hq', repos: {} },
   runner: { user: '', sudo: '/usr/bin/sudo', group: 'hq-work', pkill: '/usr/bin/pkill' },
+  backup: { enabled: true, time: '03:30', keep: 14, dir: '' },
   teammates: [],
 };
 

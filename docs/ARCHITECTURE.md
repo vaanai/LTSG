@@ -15,7 +15,7 @@ HQ is a switchboard, not an AI. It's one Node program on your server that holds 
 3. **A plan card.** You see the plan: the pieces, who does each, model and effort, the done-test. **Go**, **Change the plan** (your note goes back to the planner) or **Just answer**. A plan that's reversible and not built from outside text goes ahead by itself after 2 minutes if you don't answer. Anything about money, public posts, secrets or something irreversible waits for you.
 4. **Teammates work.** Each code piece gets its own branch and git worktree, so nobody trips over anyone. Research and questions get a read-only snapshot of the repo. The teammate gets a **context pack**: what you asked, the plan's brief, the project, what happened before on this item, the last failure, your notes, reviewer notes and lessons. It's a starting map, and it says so: read the repo and decide. It ends with a **handoff**: what it did, the evidence, what's not done, what it's unsure of, whether it wants a review, follow-ups and a lesson.
 5. **Checks, plus a reviewer when one's wanted.** The project's check commands run in the worktree. A reviewer runs at the same time when the teammate asked for one, when the work came from outside text, when it touches money, or when you forced one on Launch. Reviewers are a fresh Claude session (Sonnet at high; Opus at xhigh for money) that reads the diff cold and never changes files. Its verdict is information: it never blocks, but "concerns" means the box won't merge on its own.
-6. **Merge queue.** One merge at a time per repo, as a merge commit, so undo is one step. Projects set to **I merge** get a card; projects set to **merge on green** merge themselves after the checks, unless the work is risky, came from outside text, or the reviewer had concerns. A merge that conflicts goes back to the same session to bring its branch up to date.
+6. **Merge queue.** One merge at a time per repo, as a merge commit, so undo is one step. **Merge** on unverified work (refused steps) runs the project's checks first and merges only if they pass; if they fail, a card says which check failed with its last lines, and **Merge anyway** is only ever his explicit choice. When a change edits what the checks run (a test, its config, CI, `package.json` scripts, a file a check command names), the merge card and the item say so ("This change edits the tests the checks run: …") and a reviewer, if one runs, is asked to look at those files. That's information, not a gate. Projects set to **I merge** get a card; projects set to **merge on green** merge themselves after the checks, unless the work is risky, came from outside text, or the reviewer had concerns. A merge that conflicts goes back to the same session to bring its branch up to date.
 7. **Undo.** One tap reverts the merge commit and pushes the revert. The item shows as undone, and that counts against the teammate's record.
 
 **Several pieces.** A plan with more than one piece becomes child items that run in parallel. The parent finishes when they all do.
@@ -115,7 +115,8 @@ server/src/
     planner.ts         the planner's prompt, reading its plan, the no-planner fallback
     context.ts         context packs, warm-continuation prompts, the reviewer's prompt
     runner.ts          starts runs, per-run team-tool tokens, progress events, saves results
-    checks.ts          runs a project's checks in a worktree, keeps the failing output
+    checks.ts          runs a project's checks in a worktree, keeps the failing output; spots a change that edits what the checks run
+    backup.ts          the daily copy of hq.db, checked, and keeping the newest few
     git.ts             worktrees, merge, revert, push; one queue per repo
     holds.ts           what makes work wait without failing: usage limits, a missing sign-in, a missing repo
     pushes.ts          remembers the commits the box pushed, so they never look like outside pushes
@@ -146,6 +147,7 @@ server/src/
     github.ts          webhooks: labelled issues, outside pushes, checks
 scripts/watchdog.ts    run outside the box every 2 min; texts you if it's down
 scripts/prestart.ts    systemd's ExecStartPre: the desk rebuild, never blocks the start
+scripts/backup.ts      a backup of hq.db right now, next to the nightly ones
 prompts/               company.md, planner.md, reviewer.md, retry.md (read fresh every run)
 desk/                  the web app (Vite + React), built into desk/dist
 deploy/                systemd units, install, update and practice scripts
@@ -155,7 +157,8 @@ deploy/                systemd units, install, update and practice scripts
 
 Everything is under `data_dir` (`data/` in the box's folder unless you set it):
 
-- **`hq.db`:** one SQLite file (WAL mode) with projects, items, runs, decisions, events, notes and a small key-value table. Back it up with `sqlite3 hq.db ".backup copy.db"`.
+- **`hq.db`:** one SQLite file (WAL mode) with projects, items, runs, decisions, events, notes and a small key-value table. The box backs it up itself once a day (SQLite's online backup, checked, then renamed into place) to `backups/hq-YYYY-MM-DD.db` and keeps the newest 14 (`backup` in settings; restore in SETUP, "Backups").
+- **`backups/`:** those copies, `0600`, only the box reads them.
 - **`runs/<id>/output.log`:** each run's raw output, exactly as it came. `mcp.json` next to it holds that run's team-tools token (readable only by `hq`; with the runner on, also by the `hq-work` group so that run's teammate can read it, while the log stays `hq`'s alone).
 - **`worktrees/<project>/<item>`:** each item's git worktree while it's worked on; removed after merge or cancel. They borrow the main checkout's `node_modules`.
 - **`scratch/<item>`:** a working folder for research on projects without a repo.

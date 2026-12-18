@@ -101,7 +101,7 @@ export interface LaunchOpts {
 }
 
 export type ItemAction = 'merge' | 'merge_anyway' | 'changes' | 'undo' | 'retry' | 'cancel' | 'reply' | 'raise' | 'lower' | 'stop';
-export type ControlAction = 'pause' | 'resume' | 'quiet' | 'normal' | 'restart';
+export type ControlAction = 'pause' | 'resume' | 'quiet' | 'normal' | 'restart' | 'backup';
 
 // What a teammate can do through the team tools (MCP).
 export interface TeamOps {
@@ -130,5 +130,7 @@ export interface EngineApi {
   team(): TeamView;
   since(ts: string): SinceView;
   control(action: ControlAction, via: string): { paused: boolean; quiet: boolean };
+  // hq.db backups: where they go, when, and the ones on disk (newest first).
+  backups?(): { dir: string; time: string; enabled: boolean; keep: number; backups: { name: string; bytes: number; at: string }[]; failed_at: string | null };
   ops: TeamOps;
 }

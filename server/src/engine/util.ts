@@ -69,6 +69,26 @@ export function startOfDay(tz: string, now = new Date()): string {
   }
 }
 
+// The owner's wall clock: the day ("2026-12-18"), the time ("03:30") and the weekday ("monday").
+export function localClock(tz: string, now = new Date()): { day: string; hm: string; weekday: string } {
+  let parts: Record<string, string>;
+  try {
+    parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'long', hourCycle: 'h23',
+    }).formatToParts(now).map(p => [p.type, p.value]));
+  } catch {
+    return localClock('UTC', now);
+  }
+  return { day: `${parts.year}-${parts.month}-${parts.day}`, hm: `${parts.hour}:${parts.minute}`, weekday: parts.weekday.toLowerCase() };
+}
+
+// "3:30", "03:30" and "3:30:00" all read as "03:30"; anything else is null.
+export function clockTime(s: string | null | undefined): string | null {
+  const m = String(s ?? '').trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (!m || +m[1] > 23 || +m[2] > 59) return null;
+  return `${m[1].padStart(2, '0')}:${m[2]}`;
+}
+
 export const daysAgo = (n: number): string => new Date(Date.now() - n * 86_400_000).toISOString();
 
 // Prompts live in prompts/*.md and are read fresh every time, so the team can improve them.

@@ -26,7 +26,7 @@ All shapes are defined in `server/src/types.ts` and `server/src/engine/contract.
 | GET | /items | `?project_id&state&limit` | `{items: ItemSummary[]}` |
 | GET | /items/:id | | `ItemDetail` |
 | GET | /items/:id/diff | | `{patch}` (unified diff against the project's default branch) |
-| POST | /items/:id/action | `{action: ItemAction, note?}` | `{item}` |
+| POST | /items/:id/action | `{action: ItemAction, note?}` | `{item}`. Actions: `merge`, `merge_anyway`, `changes`, `undo`, `retry`, `cancel`, `reply`, `raise`, `lower`, `stop`. `merge` on an `unverified` item runs the project's checks first and merges only if they pass (if not, a merge card with the failure comes back); `merge_anyway` merges it without them |
 | GET | /decisions | `?status=open` | `{decisions}` |
 | POST | /decisions/:id/answer | `{key, note?}` | `{decision}` |
 | POST | /decisions/batch | `{ids, confirm_risky?}` | `{answered, skipped}` answers each with its default; cards marked public/money/irreversible/secrets are skipped unless `confirm_risky: true` |
@@ -38,7 +38,8 @@ All shapes are defined in `server/src/types.ts` and `server/src/engine/contract.
 | GET | /runs/:id | | `{run}` |
 | GET | /runs/:id/log | `?tail=400` | `text/plain` raw output |
 | GET | /since | `?ts=ISO` (default: owner's last visit) | `SinceView` |
-| POST | /control | `{action: ControlAction}` | `{paused, quiet}` |
+| POST | /control | `{action: ControlAction}` | `{paused, quiet}`. Actions: `pause`, `resume`, `quiet`, `normal`, `restart`, `backup` (a copy of `hq.db` now; the result arrives as a `backup.done` or `backup.failed` event) |
+| GET | /backups | | `{dir, enabled, time, keep, backups: [{name, bytes, at}], failed_at}` the `hq.db` backups on disk, newest first |
 | GET | /events | `?after_id&item_id&limit` | `{events}` |
 | GET | /stream | | Server-sent events. Each message: `event: hq`, `data: HqEvent`. A `: ping` comment every 25 s |
 | GET | /settings | | `{settings, secrets_set: {name: boolean}}` (never the secret values) |
@@ -72,6 +73,9 @@ Every event has `type`, `importance` (`info`, `notable`, `needs_owner`, `alarm`)
 | `item.attempts`, `item.attempt_won`, `item.attempt_failed` | info | Best of N |
 | `item.merge_conflict` | notable | A merge conflicted; the branch goes back to its session |
 | `item.merge_failed` | notable | A merge couldn't happen; the card comes back |
+| `item.merge_checks_failed` | notable | He asked to merge unverified work, its checks ran first and failed, so it wasn't merged (`data`: `cmd`, `exit`). A merge card with the failing lines offers **Send it back to fix** (`fix`), **Merge anyway** (`merge_anyway`), **I'll look first** |
+| `item.checks_edited` | info | The change edits files the checks lean on (`data.files`: `[{path, why}]`). Said once per change; the merge card repeats it |
+| `checks.passed` | info | The checks passed (`data.before_merge: true` when they ran because he merged unverified work) |
 | `item.waiting`, `item.waiting_long` | info / notable | Waiting on someone, or waiting too long |
 | `item.waiting_limit` | info | Waits for a teammate's usage limit to reset (`data.resets_at`) |
 | `item.waiting_login` | info | Waits until the teammate's tool is signed in on the box |
@@ -96,6 +100,8 @@ Every event has `type`, `importance` (`info`, `notable`, `needs_owner`, `alarm`)
 | `desk.build_failed` | notable | The rebuild before start failed; the old desk is still served (`data.output` has the tail) |
 | `box.started`, `box.restarting`, `box.paused`, `box.resumed`, `box.quiet`, `box.normal` | info | The box itself |
 | `box.problem` | alarm | The box hit a problem it couldn't handle |
+| `backup.done` | info | `hq.db` was copied (`data`: `path`, `bytes`, `items`, `removed`, `scheduled`) |
+| `backup.failed` | alarm | A backup didn't work (`data.error`). A scheduled one alarms once a day and tries again an hour later |
 
 ## Grok Bot routes (`/api/bot/...`)
 
