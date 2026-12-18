@@ -207,16 +207,12 @@ test('an undo that can\'t apply cleanly says so, leaves main clean, and can be t
   await c.waitState(a, 'undone');
 });
 
-// Found by this scenario: after an undo, the item's branch is still "merged" as far
-// as git is concerned (the revert doesn't change that), so merging it again only
-// brings the new commits. A Retry on an undone item (the desk offers one) carries on
-// warm on that branch: the re-merge conflicts with the revert (here, and the
-// practice teammate can't resolve it, so it gives up), or where it does merge, the
-// original change silently stays reverted while the item says done. A fix would
-// re-apply the change on a fresh branch (revert the revert) before the retry.
-test('Retry after Undo brings the whole change back when it merges again', {
-  todo: 'Retry on an undone item reuses its already-merged branch: the re-merge conflicts with the revert or drops the original change (engine.ts itemAction retry)',
-}, async () => {
+// After an undo, the item's branch is still "merged" as far as git is concerned
+// (the revert doesn't change that), so carrying on warm on it would conflict with
+// the revert or merge with the original change still reverted. Retry on an undone
+// item starts fresh: a new branch from the current main with the change re-applied
+// (the undo reverted), a cold run told it was merged and undone, then a merge card.
+test('Retry after Undo brings the whole change back when it merges again', async () => {
   const c = box.client;
   // Its own repo without the union merge driver, with the notes file already on main.
   const redo = makeRepo(dir, 'redo').repo;
@@ -246,4 +242,9 @@ test('Retry after Undo brings the whole change back when it merges again', {
   const ev = (await events(id)).filter(e => e.type === 'item.merge_conflict').map(e => e.summary);
   assert.equal(await c.stateOf(id), 'done', `merged again (instead: ${ev[0] ?? 'no conflict'})`);
   assert.ok(notes().includes(original), 'the original change is back on main');
+  const d = await c.item(id);
+  assert.notEqual(d.item.branch, null);
+  const builds = (d.runs as any[]).filter(r => r.role === 'builder' || r.role === 'retry');
+  assert.equal(builds[0].resume_of, null, 'the redo starts a fresh session, not the merged branch\'s');
+  assert.ok((d.notes as any[]).some(n => n.kind === 'context' && /Brought the undone change back/.test(n.body)));
 });

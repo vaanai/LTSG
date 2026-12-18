@@ -66,7 +66,7 @@ export function contextPack(p: PackInput): string {
 }
 
 // A warm continuation in the same session: only what's new.
-export function continuationPrompt(kind: 'checks' | 'owner' | 'answer' | 'restart' | 'stall' | 'conflict' | 'denied' | 'retry' | 'limit' | 'login', body: string, retryText: string): string {
+export function continuationPrompt(kind: 'checks' | 'owner' | 'answer' | 'restart' | 'stall' | 'conflict' | 'denied' | 'retry' | 'limit' | 'login' | 'redo', body: string, retryText: string): string {
   switch (kind) {
     case 'checks': return `${retryText}\n\n\`\`\`\n${tail(body, 8000)}\n\`\`\``;
     case 'owner': return `Vaan wrote this about your work (his words, verbatim):\n\n${body}\n\nTake it into account, decide what to do, and end with a fresh handoff block.`;
@@ -78,6 +78,7 @@ export function continuationPrompt(kind: 'checks' | 'owner' | 'answer' | 'restar
     case 'login': return `Your last run couldn't start because the tool wasn't signed in on the box; that's fixed now and nothing about your work was judged. Check where things stand (git status, git log), carry on, and end with a handoff block.`;
     case 'limit': return `Your last run stopped at a usage limit, which has now reset; nothing about your work was judged. Check where things stand (git status, git log), carry on from where you stopped, and end with a handoff block.`;
     case 'retry': return `${body || 'Vaan asked for another try.'} Look at where things stand, finish the work, and end with a fresh handoff block.`;
+    case 'redo': return `${body} Run the checks, commit, and end with a fresh handoff block.`;
   }
 }
 

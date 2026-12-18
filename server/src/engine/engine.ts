@@ -51,12 +51,13 @@ const LOGIN_RECHECK_MS = 15 * 60_000;
 const ACTIVE_STATES = ['new', 'planning', 'waiting_owner', 'queued', 'running', 'checking', 'review', 'stuck', 'unverified'];
 
 // What to say to a teammate when its item starts again.
-type NextKind = 'checks' | 'owner' | 'answer' | 'restart' | 'stall' | 'conflict' | 'denied' | 'retry' | 'limit' | 'login';
+type NextKind = 'checks' | 'owner' | 'answer' | 'restart' | 'stall' | 'conflict' | 'denied' | 'retry' | 'limit' | 'login' | 'redo';
 interface Next {
   kind: NextKind;
   body: string;
   warm: boolean;               // continue the same session if possible
   role: 'builder' | 'retry';
+  redo?: { merge_sha: string; revert_sha: string | null }; // an undone change coming back: re-applied on a fresh branch first
   teammate?: string;
   model?: string;
   effort?: string;
@@ -638,7 +639,7 @@ export class Engine implements EngineApi {
     const { settings, store } = this.hq;
     let item = this.item(itemId);
     const project = this.project(item.project_id);
-    const next = this.getNext(itemId);
+    let next = this.getNext(itemId);
     this.setNext(itemId, null);
     const t = teammate(settings, next?.teammate ?? item.teammate) ?? firstBuilder(settings);
     if (!t) throw new Error('no teammate is switched on');
@@ -661,6 +662,7 @@ export class Engine implements EngineApi {
         if (!out.ok) throw new Error(`could not make a worktree: ${out.stderr.trim()}`);
         this.shareForRunner(project.repo_path!, out.path);
         item = this.set(itemId, { branch, worktree: out.path });
+        if (next?.redo) next = { ...next, body: `${next.body} ${await this.reapplyUndone(item, project, next.redo)}` };
       }
       cwd = item.worktree;
     } else if (git.isRepo(project.repo_path)) {
@@ -710,6 +712,20 @@ export class Engine implements EngineApi {
       cur = p;
     }
     return cur;
+  }
+
+  // An undone change coming back: re-apply it as one commit on the item's fresh branch, so
+  // the teammate starts from the whole change on today's code rather than from a branch
+  // git already counts as merged (whose re-merge would conflict with the undo or drop it).
+  private async reapplyUndone(item: Item, project: Project, redo: { merge_sha: string; revert_sha: string | null }): Promise<string> {
+    const base = project.default_branch;
+    const out = await git.reapply(item.worktree!, redo.merge_sha, redo.revert_sha);
+    if (out.ok) {
+      this.note(item, null, 'context', `Brought the undone change back on ${item.branch} from the current ${base} (${out.how === 'revert' ? `reverted the undo ${redo.revert_sha!.slice(0, 10)}` : `replayed merge ${redo.merge_sha.slice(0, 10)}`}).`);
+      return `The box has already re-applied the whole original change on it as one commit, so it starts as it was merged. Check it still fits what's on ${base} now, and fix what made him undo it if you can tell.`;
+    }
+    this.note(item, null, 'context', `The undone change didn't re-apply cleanly on the current ${base}, so the teammate brings it back by hand: ${line(out.error, 300)}`);
+    return `The box couldn't re-apply it cleanly on today's ${base} (${line(out.error, 300)}), so bring the change back yourself: \`git show -m --first-parent ${redo.merge_sha}\` shows what it was. Fit it to the code as it is now, and fix what made him undo it if you can tell.`;
   }
 
   // ================= best of N =================
@@ -1787,6 +1803,26 @@ export class Engine implements EngineApi {
     this.kick();
   }
 
+  // Retry on an undone item: its branch is already merged as far as git is concerned (the
+  // undo doesn't change that), so it starts fresh: a new branch from the current default
+  // branch with the change re-applied (see reapplyUndone), a cold session, and a brief that
+  // says it was merged and undone, with his reason if he gave one.
+  private redoUndone(item: Item, text: string | null): void {
+    const { store } = this.hq;
+    const project = this.project(item.project_id);
+    const undone = store.listEvents({ item_id: item.id, limit: 300 }).find(e => e.type === 'item.undone');
+    const revert = typeof undone?.data.revert_sha === 'string' ? undone.data.revert_sha : null;
+    const why = store.listNotes({ item_id: item.id, kind: 'owner', limit: 50 }).find(n => n.body.startsWith('Undone: '))?.body.slice(8) ?? null;
+    if (item.worktree && git.isRepo(project.repo_path)) void git.removeWorktree(project.repo_path, item.worktree);
+    this.set(item.id, { branch: null, worktree: null, session_ref: null });
+    const body = [
+      `This change was merged into ${project.default_branch}, then Vaan undid it${why ? ` (why, in his words: ${why})` : ' (he didn\'t say why)'}.`,
+      `He asked to bring it back${text ? ` (his words: ${text})` : ''}.`,
+      `You're on a fresh branch from the current ${project.default_branch}.`,
+    ].join(' ');
+    this.setNext(item.id, { kind: 'redo', body, role: 'builder', warm: false, redo: { merge_sha: item.merge_sha!, revert_sha: revert } });
+  }
+
   // ================= item actions =================
 
   itemAction(item_id: number, action: ItemAction, note?: string | null): Item {
@@ -1867,7 +1903,9 @@ export class Engine implements EngineApi {
         this.hq.store.setKv(`switched:${item.id}`, '');
         this.hq.store.setKv(`stalls:${item.id}`, '0');
         if (!item.plan) { this.set(item.id, { state: 'new' }); void this.plan(item.id); return this.item(item.id); }
-        if (item.teammate) this.setNext(item.id, { kind: 'retry', body: text ? `He asked for another try (his words): ${text}` : 'He asked for another try.', role: 'builder', warm: true });
+        if (item.state === 'undone' && item.merge_sha && this.branchWork(item, this.project(item.project_id))) {
+          this.redoUndone(item, text);
+        } else if (item.teammate) this.setNext(item.id, { kind: 'retry', body: text ? `He asked for another try (his words): ${text}` : 'He asked for another try.', role: 'builder', warm: true });
         this.withdrawCards(item.id);
         this.set(item.id, { state: 'queued' });
         this.emit(item, 'item.requeued', `Trying #${item.id} again`, 'info', {}, 'owner');

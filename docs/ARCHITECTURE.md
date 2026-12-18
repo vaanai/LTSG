@@ -17,7 +17,7 @@ HQ is a switchboard, not an AI. It's one Node program on your server that holds 
 4. **Teammates work.** Each code piece gets its own branch and git worktree, so nobody trips over anyone. Research and questions get a read-only snapshot of the repo. The teammate gets a **context pack**: what you asked, the plan's brief, the project, what happened before on this item, the last failure, your notes, reviewer notes and lessons. It's a starting map, and it says so: read the repo and decide. It ends with a **handoff**: what it did, the evidence, what's not done, what it's unsure of, whether it wants a review, follow-ups and a lesson.
 5. **Checks, plus a reviewer when one's wanted.** The project's check commands run in the worktree (as `hq-runner` when the runner is set, so a changed test gets no more than the teammate had). A reviewer runs at the same time when the teammate asked for one, when the work came from outside text, when it touches money, or when you forced one on Launch. Reviewers are a fresh Claude session (Sonnet at high; Opus at xhigh for money) that reads the diff cold and never changes files. Its verdict is information: it never blocks, but "concerns" means the box won't merge on its own.
 6. **Merge queue.** One merge at a time per repo, as a merge commit, so undo is one step. **Merge** on unverified work (refused steps) runs the project's checks first and merges only if they pass; if they fail, a card says which check failed with its last lines, and **Merge anyway** is only ever his explicit choice. When a change edits what the checks run (a test, its config, CI, `package.json` scripts, a file a check command names), the merge card and the item say so ("This change edits the tests the checks run: …") and a reviewer, if one runs, is asked to look at those files. That's information, not a gate. Projects set to **I merge** get a card; projects set to **merge on green** merge themselves after the checks, unless the work is risky, came from outside text, or the reviewer had concerns. A merge that conflicts goes back to the same session to bring its branch up to date.
-7. **Undo.** One tap reverts the merge commit and pushes the revert. The item shows as undone, and that counts against the teammate's record.
+7. **Undo.** One tap reverts the merge commit and pushes the revert. The item shows as undone, and that counts against the teammate's record. **Retry** on an undone item never reuses its old branch (git counts it as merged, so merging it again would clash with the undo or leave the change out): the change comes back on a new branch, re-applied, and goes through the checks and the merge card again.
 
 **Several pieces.** A plan with more than one piece becomes child items that run in parallel. The parent finishes when they all do.
 
@@ -42,7 +42,8 @@ HQ is a switchboard, not an AI. It's one Node program on your server that holds 
 | `unverified` | Steps were refused, so it can't be called done | Your card: **Retry with permissions fixed**, **I'll look myself**, **Drop it** |
 | `stuck` | A teammate went quiet, you pressed Stop, or the box hit a problem | The heartbeat retries it; or your **Retry** / **Cancel** |
 | `failed` | Gave up after the tries ran out | Your **Retry** (fresh count) |
-| `cancelled`, `undone` | Finished that way | Nothing; they stay on the record |
+| `cancelled` | Finished that way | Nothing; it stays on the record |
+| `undone` | Merged, then undone | Your **Retry** brings it back: a fresh branch from today's default branch with the change re-applied (the undo reverted), and a fresh run told it was merged and undone and why, if you said |
 
 ## When something doesn't land
 

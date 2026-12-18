@@ -296,6 +296,25 @@ export function revertMerge(repo: string, sha: string, base: string, remote?: st
   });
 }
 
+// Brings an undone merge's change back as one new commit in the worktree `wt`
+// (a fresh branch from the current default branch): reverts the undo when that
+// commit is known, else replays the merge against its first parent. A conflict is
+// aborted and the worktree left as it was.
+export async function reapply(wt: string, mergeSha: string, revertSha: string | null): Promise<{ ok: true; how: 'revert' | 'cherry-pick' } | { ok: false; error: string }> {
+  const id = (await hasIdentity(wt)) ? [] : IDENTITY;
+  if (revertSha && (await git(wt, ['cat-file', '-e', `${revertSha}^{commit}`])).ok) {
+    const out = await git(wt, [...id, 'revert', '--no-edit', revertSha]);
+    if (out.ok) return { ok: true, how: 'revert' };
+    await git(wt, ['revert', '--abort']);
+  }
+  const parents = (await git(wt, ['rev-list', '--parents', '-n', '1', mergeSha])).stdout.trim().split(' ').length - 1;
+  if (parents < 1) return { ok: false, error: `the merge commit ${mergeSha.slice(0, 10)} isn't in the repo` };
+  const out = await git(wt, [...id, 'cherry-pick', ...(parents > 1 ? ['-m', '1'] : []), mergeSha]);
+  if (out.ok) return { ok: true, how: 'cherry-pick' };
+  await git(wt, ['cherry-pick', '--abort']);
+  return { ok: false, error: (out.stderr || out.stdout).trim().slice(-600) };
+}
+
 // Undoes a range of commits someone pushed to the remote's default branch.
 export function revertPushed(repo: string, remote: string, base: string, before: string, after: string, onSha?: (sha: string) => void): Promise<{ ok: boolean; error?: string }> {
   return withRepo(repo, async () => {

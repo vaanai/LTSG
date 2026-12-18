@@ -26,7 +26,7 @@ All shapes are defined in `server/src/types.ts` and `server/src/engine/contract.
 | GET | /items | `?project_id&state&limit` | `{items: ItemSummary[]}` |
 | GET | /items/:id | | `ItemDetail` |
 | GET | /items/:id/diff | | `{patch}` (unified diff against the project's default branch) |
-| POST | /items/:id/action | `{action: ItemAction, note?}` | `{item}`. Actions: `merge`, `merge_anyway`, `changes`, `undo`, `retry`, `cancel`, `reply`, `raise`, `lower`, `stop`. `merge` on an `unverified` item runs the project's checks first and merges only if they pass (if not, a merge card with the failure comes back); `merge_anyway` merges it without them |
+| POST | /items/:id/action | `{action: ItemAction, note?}` | `{item}`. Actions: `merge`, `merge_anyway`, `changes`, `undo`, `retry`, `cancel`, `reply`, `raise`, `lower`, `stop`. `merge` on an `unverified` item runs the project's checks first and merges only if they pass (if not, a merge card with the failure comes back); `merge_anyway` merges it without them. `retry` on an `undone` item starts it fresh on a new branch with the change re-applied |
 | GET | /decisions | `?status=open` | `{decisions}` |
 | POST | /decisions/:id/answer | `{key, note?}` | `{decision}` |
 | POST | /decisions/batch | `{ids, confirm_risky?}` | `{answered, skipped}` answers each with its default; cards marked public/money/irreversible/secrets are skipped unless `confirm_risky: true` |
