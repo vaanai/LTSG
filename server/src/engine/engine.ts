@@ -1618,7 +1618,18 @@ export class Engine implements EngineApi {
           void this.doMerge(item.id, 'box').catch(err => this.boxProblem(item, 'merging', err));
           continue;
         }
-        const h = this.lastWorkRun(item.id, true)?.handoff;
+        // He already said merge to this work and the box stopped before it finished: finish it.
+        // Only once per answer (a merge that keeps failing comes back to him as a card), and
+        // only when that answer came after the work it merges (newer work needs a new yes).
+        const work = this.lastWorkRun(item.id, true);
+        if (lastMerge?.status === 'answered' && (lastMerge.answer === 'merge' || lastMerge.answer === 'merge_anyway')
+          && (!work?.ended_at || lastMerge.created_at >= work.ended_at) && store.getKv(`remerge:${lastMerge.id}`) !== '1') {
+          store.setKv(`remerge:${lastMerge.id}`, '1');
+          this.emit(item, 'item.merge_resumed', `Finishing the merge of #${item.id} you approved before the box stopped`, 'info', { decision_id: lastMerge.id });
+          void this.doMerge(item.id, lastMerge.answered_via ?? 'desk', lastMerge.answer === 'merge_anyway').catch(err => this.boxProblem(item, 'merging', err));
+          continue;
+        }
+        const h = work?.handoff;
         this.askToMerge(item, [h?.did ? `What changed: ${line(h.did, 500)}` : '', 'Asked again: the earlier card was answered but the merge never finished.'].filter(Boolean).join('\n'), null);
         continue;
       }

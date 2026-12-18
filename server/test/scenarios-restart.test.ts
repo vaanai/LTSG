@@ -284,7 +284,8 @@ test('a Duet claim survives a crash: the item stays Duet\'s and its handoff land
 // git has already written the merged files into the main checkout (staged) when
 // it runs the pre-merge-commit hook, and nothing has been committed yet. Killed
 // there, the box comes back to a main checkout holding the merge's changes; it
-// has to recognise that as its own unfinished merge and run the merge again.
+// has to recognise that as its own unfinished merge and run the merge again,
+// without asking him a second time: he already said merge.
 test('killed inside a merge: no half-done merge is left behind and the item merges exactly once', async () => {
   const mark = join(dir, `merge-mark-${Date.now()}`);
   await startBox({ SCN_MERGE_SLEEP: '30', SCN_MERGE_MARK: mark });
@@ -298,10 +299,10 @@ test('killed inside a merge: no half-done merge is left behind and the item merg
   assert.equal(sh(crashRepo, 'rev-parse', 'main').trim(), headBefore, 'the merge never committed');
 
   await startBox({ SCN_MERGE_SLEEP: '0' });
-  const again = await c().waitCard(id, 'merge', 20_000);
-  assert.match(again.facts, /Asked again/, 'the box asked again rather than leaving it in review with nothing to press');
-  const answers = await mergeUntilDone(id, 10_000);
-  assert.equal(answers, 1, 'one more answer is enough');
+  await c().waitState(id, 'done', 20_000);
+  const merges = ((await c().ok('GET', `/api/decisions?item_id=${id}`)).decisions as any[]).filter(d => d.kind === 'merge');
+  assert.equal(merges.length, 1, 'he isn\'t asked again for a merge he already approved');
+  assert.ok(((await c().ok('GET', `/api/events?item_id=${id}`)).events as any[]).some(e => e.type === 'item.merge_resumed'));
   const it = (await c().item(id)).item;
   assert.equal(sh(crashRepo, 'rev-parse', 'main').trim(), it.merge_sha);
   assert.equal(mergesOf(id, crashRepo).length, 1, 'merged exactly once');

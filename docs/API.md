@@ -80,6 +80,7 @@ Every event has `type`, `importance` (`info`, `notable`, `needs_owner`, `alarm`)
 | `item.attempts`, `item.attempt_won`, `item.attempt_failed` | info | Best of N |
 | `item.merge_conflict` | notable | A merge conflicted; the branch goes back to its session |
 | `item.merge_failed` | notable | A merge couldn't happen; the card comes back |
+| `item.merge_resumed` | info | The box stopped in the middle of a merge he'd approved; it finishes that merge on coming back instead of asking again |
 | `item.moved` | info | An item went to another project before it started: the planner's pick (actor: the planner) or his `project:<id>` answer (actor `owner`). `data`: `from`, `to` |
 | `item.merge_checks_failed` | notable | He asked to merge unverified work, its checks ran first and failed, so it wasn't merged (`data`: `cmd`, `exit`). A merge card with the failing lines offers **Send it back to fix** (`fix`), **Merge anyway** (`merge_anyway`), **I'll look first** |
 | `item.checks_edited` | info | The change edits files the checks lean on (`data.files`: `[{path, why}]`). Said once per change; the merge card repeats it |
