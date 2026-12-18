@@ -195,6 +195,7 @@ export function merge(repo: string, branch: string, base: string, message: strin
     const cur = (await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim();
     if (cur !== base) return { ok: false, conflict: false, error: `the main checkout at ${repo} is on "${cur}", not "${base}"` };
     const id = (await hasIdentity(repo)) ? [] : IDENTITY;
+    await clearInterruptedMerge(repo, branch);
     if (remote) await catchUp(repo, remote, base);
     const out = await git(repo, [...id, 'merge', '--no-ff', '--no-edit', '-m', message, branch]);
     if (!out.ok) {
@@ -206,6 +207,23 @@ export function merge(repo: string, branch: string, base: string, message: strin
     }
     return { ok: true, sha: (await git(repo, ['rev-parse', 'HEAD'])).stdout.trim() };
   });
+}
+
+// A merge of `branch` that was killed before it committed (the box died inside
+// it, say in a slow pre-merge-commit hook) leaves the merged files staged in the
+// main checkout, and every later merge then refuses to run. When the checkout
+// holds exactly what merging `branch` into HEAD gives, staged, and nothing else,
+// that's our own unfinished merge: put the checkout back so it can run again.
+// Anything else in the checkout is someone's own work and is left alone.
+async function clearInterruptedMerge(repo: string, branch: string): Promise<void> {
+  if (!(await git(repo, ['status', '--porcelain', '--untracked-files=no'])).stdout.trim()) return;
+  if (!(await git(repo, ['diff', '--quiet'])).ok) return; // unstaged changes: not the box's
+  const merged = await git(repo, ['merge-tree', '--write-tree', 'HEAD', branch]);
+  if (!merged.ok) return; // it conflicts, or git is older than 2.38
+  const staged = await git(repo, ['write-tree']);
+  const want = merged.stdout.trim().split('\n')[0];
+  if (!staged.ok || !want || staged.stdout.trim() !== want) return;
+  await git(repo, ['reset', '-q', '--hard', 'HEAD']);
 }
 
 // The merge commit on `base` that brought `branch` in, when its commits are

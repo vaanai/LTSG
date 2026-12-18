@@ -6,7 +6,7 @@
 //    through the queue, and two can be undone newest first
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startBox, makeRepo, guardPath, sh, waitFor, tempDir, cleanup, DUET } from './helpers/scenario.ts';
 import type { Box } from './helpers/scenario.ts';
@@ -232,4 +232,23 @@ test('a merge that conflicts goes back to the same session, leaves main clean, a
   const retried = await c.ok('POST', `/api/items/${b}/action`, { action: 'retry', note: 'rebase on main first' });
   assert.equal(retried.item.failures, 0);
   await c.ok('POST', `/api/items/${b}/action`, { action: 'cancel' });
+});
+
+test('a merge never throws away the owner\'s own uncommitted work in the main checkout', async () => {
+  const c = box.client;
+  // He has an edit staged and another unstaged in the main checkout.
+  writeFileSync(join(repoB, 'README.md'), '# beta\n\nHis staged edit.\n');
+  sh(repoB, 'add', 'README.md');
+  writeFileSync(join(repoB, 'NOTES-LOCAL.md'), 'untracked scratch\n');
+  const id = await c.launch({ project_id: 'beta', title: 'Merge beside his edit', body: 'add a note' });
+  const card = await c.waitCard(id, 'merge');
+  await c.answer(card.id, 'merge');
+  await waitFor('the merge to land or come back', async () => (await c.stateOf(id)) === 'done' || (await c.ok('GET', `/api/events?item_id=${id}`)).events.some((e: any) => e.type === 'item.merge_failed'));
+  assert.equal(readFileSync(join(repoB, 'README.md'), 'utf8'), '# beta\n\nHis staged edit.\n', 'his edit is still there');
+  assert.match(sh(repoB, 'diff', '--cached', '--name-only'), /README\.md/, 'still staged');
+  assert.equal(readFileSync(join(repoB, 'NOTES-LOCAL.md'), 'utf8'), 'untracked scratch\n');
+  // Tidy up as he would.
+  sh(repoB, 'reset', '-q', 'HEAD', 'README.md');
+  sh(repoB, 'checkout', '--', 'README.md');
+  if ((await c.stateOf(id)) !== 'done') await c.ok('POST', `/api/items/${id}/action`, { action: 'cancel' });
 });

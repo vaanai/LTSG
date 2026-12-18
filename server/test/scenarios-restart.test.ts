@@ -284,17 +284,11 @@ test('a Duet claim survives a crash: the item stays Duet\'s and its handoff land
   await killBox();
 });
 
-// Found by this scenario: git has already written the merged files into the main
-// checkout (staged) when it runs the pre-merge-commit hook, and nothing has been
-// committed yet. Killed there, the box comes back to a main checkout with the
-// merge's changes staged and no MERGE_HEAD; every later `git merge` refuses
-// ("Your local changes ... would be overwritten"), so the merge card comes back
-// forever with that error. Needs a decision in git.ts merge(): recognise its own
-// interrupted merge (e.g. the staged tree equals `git merge-tree` of HEAD and the
-// branch) and reset it, rather than touching changes someone else made by hand.
-test('killed inside a merge: no half-done merge is left behind and the item merges exactly once', {
-  todo: 'a merge killed in its commit step leaves its changes staged in the main checkout; every later merge fails (git.ts merge)',
-}, async () => {
+// git has already written the merged files into the main checkout (staged) when
+// it runs the pre-merge-commit hook, and nothing has been committed yet. Killed
+// there, the box comes back to a main checkout holding the merge's changes; it
+// has to recognise that as its own unfinished merge and run the merge again.
+test('killed inside a merge: no half-done merge is left behind and the item merges exactly once', async () => {
   const mark = join(dir, `merge-mark-${Date.now()}`);
   await startBox({ SCN_MERGE_SLEEP: '30', SCN_MERGE_MARK: mark });
   const id = await c().launch({ project_id: 'crash', title: 'Survive a crash mid-merge', body: 'add a note' });
@@ -307,8 +301,10 @@ test('killed inside a merge: no half-done merge is left behind and the item merg
   assert.equal(sh(crashRepo, 'rev-parse', 'main').trim(), headBefore, 'the merge never committed');
 
   await startBox({ SCN_MERGE_SLEEP: '0' });
-  const answers = await mergeUntilDone(id, 6000);
-  assert.ok(answers >= 1, 'the box asked again rather than leaving it in review with nothing to press');
+  const again = await c().waitCard(id, 'merge', 20_000);
+  assert.match(again.facts, /Asked again/, 'the box asked again rather than leaving it in review with nothing to press');
+  const answers = await mergeUntilDone(id, 10_000);
+  assert.equal(answers, 1, 'one more answer is enough');
   const it = (await c().item(id)).item;
   assert.equal(sh(crashRepo, 'rev-parse', 'main').trim(), it.merge_sha);
   assert.equal(mergesOf(id, crashRepo).length, 1, 'merged exactly once');
