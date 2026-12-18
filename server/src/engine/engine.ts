@@ -20,7 +20,7 @@ import type { LimitHit } from '../adapters/limits.ts';
 import type { TeammateConfig, Settings } from '../config.ts';
 import { heldUntil, limitOwner, repoMissing, codeKind, loginHold, loginAdvice, runnerHold, runnerHoldFor } from './holds.ts';
 import type { LoginHold, RunnerHold } from './holds.ts';
-import { runAsFor, runnerBin, runnerInUse, checkRunner, gidOf, shareWorktree, shareDir, shareParents, sudoRefusal, resolveBin } from '../adapters/runas.ts';
+import { runAsFor, runnerBin, runnerInUse, checksRunAs, checkRunner, gidOf, shareWorktree, shareDir, shareParents, sudoRefusal, resolveBin } from '../adapters/runas.ts';
 import type { RunAs } from '../adapters/runas.ts';
 import { userInfo } from 'node:os';
 import type { AdapterDeps } from '../adapters/index.ts';
@@ -749,11 +749,11 @@ export class Engine implements EngineApi {
     if (await lost()) return;
     if (!ahead) { m.state = 'failed'; m.why = 'no commits'; return this.decideGroup(group); }
     m.state = 'checking';
-    m.checks = await runChecks(project.checks, m.worktree, CHECK_TIMEOUT_MS);
+    m.checks = await this.projectChecks(project, m.worktree);
     if (await lost()) return;
     m.size = git.diffSize(project.repo_path!, `${project.default_branch}...${m.branch}`);
     m.state = m.checks.passed ? 'passed' : 'failed';
-    if (!m.checks.passed) m.why = failureOutput(m.checks);
+    if (!m.checks.passed) m.why = m.checks.refused ? `the checks couldn't run as the runner: ${m.checks.refused}` : failureOutput(m.checks);
     this.note(item, null, 'check', `Attempt by ${m.teammate} (${m.model}): ${describeChecks(m.checks)}`, 'box', run.id);
     return this.decideGroup(group);
   }
@@ -913,6 +913,8 @@ export class Engine implements EngineApi {
     const checks = await this.projectChecks(project, item.worktree!);
     item = this.item(itemId);
     if (item.state !== 'checking') return;
+    if (checks.refused) return this.holdChecks(item, run, checks.refused);
+    this.hq.store.setKv(`checks_held:${itemId}`, '');
     this.note(item, null, 'check', describeChecks(checks), 'box', run.id);
     if (!checks.passed) {
       for (const r of this.runner.activeFor(itemId)) if (r.role === 'reviewer') { this.cancelReasons.set(r.id, 'checks'); this.runner.cancel(r.id); }
@@ -1109,6 +1111,10 @@ export class Engine implements EngineApi {
     this.emit(item, 'item.checking', `Running the checks on #${item.id} before merging it, since it was never verified${project.checks.length ? `: ${project.checks.join(' && ')}` : ''}`, 'info', { before_merge: true });
     const checks = await this.projectChecks(project, wt);
     const fresh = this.item(item.id);
+    if (checks.refused) {
+      this.emit(fresh, 'item.merge_checks_failed', `Didn't merge #${item.id}: the box couldn't run its checks as ${this.hq.settings.runner.user} (${line(checks.refused, 120)}). Press Merge again once the runner is fixed.`, 'notable', { refused: checks.refused });
+      return false;
+    }
     this.note(fresh, null, 'check', `Before merging (it was unverified):\n${describeChecks(checks)}`);
     if (checks.passed) {
       this.emit(fresh, 'checks.passed', `Checks passed on #${item.id}${checks.note ? ` (${checks.note})` : ''}, so it merges`, 'info', { before_merge: true });
@@ -1165,9 +1171,37 @@ export class Engine implements EngineApi {
     this.emit(item, 'item.checks_edited', `#${item.id} edits the tests its checks run (${edits.length} file${edits.length === 1 ? '' : 's'})`, 'info', { files: edits });
   }
 
-  // A project's checks in a worktree.
-  private projectChecks(project: Project, cwd: string): Promise<ChecksOutcome> {
-    return runChecks(project.checks, cwd, CHECK_TIMEOUT_MS);
+  // A project's checks in a worktree: as the runner when one is set, so a test a teammate
+  // changed gets no more than the teammate had. If sudo won't start them, nothing runs as the
+  // box instead: the outcome says `refused` and the runner's hold (one alarm) explains.
+  private async projectChecks(project: Project, cwd: string): Promise<ChecksOutcome> {
+    const as = checksRunAs(this.hq.settings);
+    if (as && project.checks.length) {
+      const held = runnerHoldFor(this.hq, as.user);
+      if (held || this.runnerChecking.has(as.user)) return { passed: false, results: [], refused: held?.message ?? `the box is still checking that it can start the checks as ${as.user}` };
+    }
+    const out = await runChecks(project.checks, cwd, CHECK_TIMEOUT_MS, as);
+    if (as && out.refused) this.noteRunner(as, out.refused);
+    return out;
+  }
+
+  // Checks the box couldn't start as the runner: the item waits in `checking` (the teammate's
+  // work is done and isn't redone), and they run again when the runner check passes.
+  private holdChecks(item: Item, run: Run, why: string): void {
+    for (const r of this.runner.activeFor(item.id)) if (r.role === 'reviewer') { this.cancelReasons.set(r.id, 'checks'); this.runner.cancel(r.id); }
+    if (this.hq.store.getKv(`checks_held:${item.id}`)) return;
+    this.hq.store.setKv(`checks_held:${item.id}`, String(run.id));
+    this.emit(item, 'item.waiting', `#${item.id}'s checks wait until the box can run them as ${this.hq.settings.runner.user}: ${line(why, 160)}`, 'info', { checks_held: true });
+  }
+
+  private releaseHeldChecks(): void {
+    for (const item of this.hq.store.listItems({ states: ['checking'], limit: 1000 })) {
+      if (!this.hq.store.getKv(`checks_held:${item.id}`)) continue;
+      const run = this.lastWorkRun(item.id, true);
+      if (!run || !item.worktree || !existsSync(item.worktree)) continue;
+      this.hq.store.setKv(`checks_held:${item.id}`, '');
+      void this.checkStage(item.id, run).catch(err => this.boxProblem(item, 'checks', err));
+    }
   }
 
   // One more try, smarter each time: same session first, then the other vendor, then give up honestly.
@@ -1397,7 +1431,7 @@ export class Engine implements EngineApi {
 
   // The worktree (and its corner of the repo's git folder) shared with the runner's group.
   private shareForRunner(repo: string, wt: string): void {
-    const r = runnerInUse(this.hq.settings);
+    const r = runnerInUse(this.hq.settings) ?? checksRunAs(this.hq.settings);
     if (!r) return;
     const gid = gidOf(r.group);
     try {
@@ -1418,6 +1452,13 @@ export class Engine implements EngineApi {
       cur.teammates.push(t);
       out.set(r.user, cur);
     }
+    // The checks run as the runner too, through its shell.
+    const c = checksRunAs(this.hq.settings);
+    if (c) {
+      const cur = out.get(c.user) ?? { r: c, bins: [], teammates: [] };
+      cur.bins.push(c.shell);
+      out.set(c.user, cur);
+    }
     return out;
   }
 
@@ -1428,7 +1469,7 @@ export class Engine implements EngineApi {
       if (this.runnerChecking.has(user)) continue;
       this.runnerChecking.add(user);
       void checkRunner(u.r, u.bins, this.hq.settings.data_dir)
-        .then(res => { if (res.ok) this.clearRunner(user); else this.noteRunner(u.r, res.message); })
+        .then(res => { this.runnerChecking.delete(user); if (res.ok) this.clearRunner(user); else this.noteRunner(u.r, res.message); })
         .catch(err => this.noteRunner(u.r, err instanceof Error ? err.message : String(err)))
         .finally(() => { this.runnerChecking.delete(user); this.kick(); });
     }
@@ -1450,7 +1491,7 @@ export class Engine implements EngineApi {
     store.setKv(`runner:${r.user}`, JSON.stringify(h));
     if (cur) return;
     const u = this.runnerUsers().get(r.user);
-    const names = u?.teammates.map(t => t.name) ?? [];
+    const names = [...(u?.teammates.map(t => t.name) ?? []), ...(checksRunAs(this.hq.settings)?.user === r.user ? ['the checks'] : [])];
     const ids = new Set(u?.teammates.map(t => t.id) ?? []);
     const waiting = store.listItems({ states: ['new', 'queued'], limit: 5000 })
       .filter(i => (i.state === 'new' ? ids.has(this.hq.settings.planner.teammate) : !!i.teammate && ids.has(i.teammate))).length;
@@ -1467,9 +1508,11 @@ export class Engine implements EngineApi {
   }
 
   private clearRunner(user: string): void {
-    if (!runnerHoldFor(this.hq, user)) return;
+    // Checks that waited only for this check to finish (no hold was ever set) go now too.
+    if (!runnerHoldFor(this.hq, user)) { this.releaseHeldChecks(); return; }
     this.hq.store.setKv(`runner:${user}`, '');
     this.hq.bus.emit({ type: 'runner.ok', importance: 'info', actor: 'box', summary: `Teammates start as ${user} again; their work picks up`, data: { user } });
+    this.releaseHeldChecks();
     this.kick();
   }
 

@@ -46,6 +46,7 @@ export interface RunnerSettings {
   sudo: string;     // absolute path to sudo
   group: string;    // the group the box and the runner share for worktrees ("" = leave groups alone)
   pkill: string;    // absolute path to pkill, which stops a run's leftovers as the runner
+  check_shell?: string; // with `user` set, the project checks run as `<check_shell> -lc '<command>'` as the runner too
 }
 
 export interface Settings {
@@ -134,7 +135,7 @@ export const DEFAULT_SETTINGS: Settings = {
   grokbot: { enabled: true, min_importance: 'notable' },
   alarm: { telegram: true, heartbeat_minutes: 10 },
   github: { enabled: false, bot_login: '', label: 'hq', repos: {} },
-  runner: { user: '', sudo: '/usr/bin/sudo', group: 'hq-work', pkill: '/usr/bin/pkill' },
+  runner: { user: '', sudo: '/usr/bin/sudo', group: 'hq-work', pkill: '/usr/bin/pkill', check_shell: '/bin/bash' },
   backup: { enabled: true, time: '03:30', keep: 14, dir: '' },
   teammates: [],
 };

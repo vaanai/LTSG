@@ -30,6 +30,14 @@ export function runAsFor(settings: Pick<Settings, 'runner'>, t: TeammateConfig):
   return { user, sudo: r?.sudo || '/usr/bin/sudo', group: r?.group ?? 'hq-work', pkill: r?.pkill || '/usr/bin/pkill' };
 }
 
+// The checks run as the runner whenever `runner.user` is set: they run code a teammate
+// wrote (tests, package.json scripts), so they get no more than the teammate had.
+export function checksRunAs(settings: Pick<Settings, 'runner'>): (RunAs & { shell: string }) | null {
+  const r = settings.runner;
+  if (!r?.user) return null;
+  return { user: r.user, sudo: r.sudo || '/usr/bin/sudo', group: r.group ?? 'hq-work', pkill: r.pkill || '/usr/bin/pkill', shell: r.check_shell || '/bin/bash' };
+}
+
 // Does any teammate run as someone else? Then the box shares worktrees and per-run files.
 export function runnerInUse(settings: Pick<Settings, 'runner' | 'teammates'>): RunAs | null {
   for (const t of settings.teammates) {

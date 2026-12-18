@@ -5,7 +5,7 @@
 #   git clone <your LTSG repo> ~/LTSG && bash ~/LTSG/deploy/install.sh
 #   (or: bash deploy/install.sh <git-url-or-path> to clone from somewhere else)
 #
-#   bash deploy/install.sh --runner [--claude PATH] [--grok PATH]
+#   bash deploy/install.sh --runner [--claude PATH] [--grok PATH] [--check-shell PATH]
 #   also walls teammates off from the box's secrets (step 7; docs/SETUP.md,
 #   "Teammates and the box's secrets"). Safe to run again on a box that's set up.
 #
@@ -21,8 +21,9 @@
 #   6. copies the systemd units in (it doesn't start anything)
 #   7. with --runner: the user `hq-runner` (no login shell) and the group
 #      `hq-work` (hq and hq-runner), /etc/sudoers.d/hq-runner letting hq start
-#      Claude Code, Grok and pkill as hq-runner and nothing else (checked with
-#      visudo first), and a systemd drop-in that lets the box use sudo
+#      Claude Code, Grok, the project checks' shell (/bin/bash) and pkill as
+#      hq-runner and nothing else (checked with visudo first), and a systemd
+#      drop-in that lets the box use sudo
 set -euo pipefail
 
 HQ_USER=hq
@@ -38,12 +39,14 @@ WORK_GROUP=hq-work
 RUNNER=0
 CLAUDE_BIN=""
 GROK_BIN=""
+CHECK_SHELL=/bin/bash
 SRC_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --runner) RUNNER=1 ;;
     --claude) CLAUDE_BIN=${2:?--claude needs a path}; shift ;;
     --grok)   GROK_BIN=${2:?--grok needs a path}; shift ;;
+    --check-shell) CHECK_SHELL=${2:?--check-shell needs a path}; shift ;;
     -h|--help) sed -n '2,30p' "${BASH_SOURCE[0]}"; exit 0 ;;
     -*) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
     *) SRC_ARG=$1 ;;
@@ -214,15 +217,18 @@ if [ "$RUNNER" -eq 1 ]; then
   case "$CLAUDE_PATH $GROK_PATH" in
     *"$HQ_HOME/"*) die "$HQ_HOME is $HQ_USER's own; $RUNNER_USER can't run a CLI from there. Install it for $RUNNER_USER (docs/SETUP.md) or system-wide." ;;
   esac
+  case "$CHECK_SHELL" in /*) ;; *) die "--check-shell needs an absolute path (sudo matches rules by path)" ;; esac
   # SETENV: the box passes the run's variables by name (--preserve-env), never on the command line.
   # umask 002: what a teammate makes in its worktree stays the group's, so the box can commit and clean up.
+  # The check shell: the box runs each project check as `$CHECK_SHELL -lc '<check>'` as the runner,
+  # so a test a teammate changed can't read what the teammate couldn't.
   SUDOERS_TMP=$(mktemp)
   cat > "$SUDOERS_TMP" <<SUDOERS
 # Written by LTSG deploy/install.sh --runner. The HQ box (user $HQ_USER) may start
-# these as $RUNNER_USER, and nothing else. Teammates run as $RUNNER_USER so they
-# can't read the box's .env, database or push key.
+# these as $RUNNER_USER, and nothing else. Teammates (and the project checks, through
+# the shell) run as $RUNNER_USER so they can't read the box's .env, database or push key.
 Defaults>$RUNNER_USER umask=0002, umask_override
-$HQ_USER ALL=($RUNNER_USER) NOPASSWD:SETENV: $CLAUDE_PATH, $GROK_PATH, $PKILL
+$HQ_USER ALL=($RUNNER_USER) NOPASSWD:SETENV: $CLAUDE_PATH, $GROK_PATH, $CHECK_SHELL, $PKILL
 SUDOERS
   if ! $SUDO visudo -cf "$SUDOERS_TMP" >/dev/null; then
     rm -f "$SUDOERS_TMP"
@@ -232,7 +238,7 @@ SUDOERS
     ok "/etc/sudoers.d/hq-runner already says this (left as it is)"
   else
     $SUDO install -o root -g root -m 440 "$SUDOERS_TMP" /etc/sudoers.d/hq-runner
-    ok "/etc/sudoers.d/hq-runner: $HQ_USER may start $CLAUDE_PATH, $GROK_PATH and $PKILL as $RUNNER_USER"
+    ok "/etc/sudoers.d/hq-runner: $HQ_USER may start $CLAUDE_PATH, $GROK_PATH, $CHECK_SHELL and $PKILL as $RUNNER_USER"
   fi
   rm -f "$SUDOERS_TMP"
   $SUDO visudo -c >/dev/null || die "sudo's whole configuration doesn't check out now; look at /etc/sudoers.d/hq-runner."

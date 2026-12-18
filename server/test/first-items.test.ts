@@ -4,7 +4,7 @@
 // look at who does what. Real engine, real git, the practice teammate.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, existsSync, mkdirSync, readdirSync, readFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -243,9 +243,9 @@ test('a failed backup raises one alarm a day and tries again later', async () =>
 
 // ---- 4. the planner picks the project ----
 
-// A second box whose practice teammate really plans (the main one plans by itself).
-function plannerBox(): { hq: Hq; engine: Engine; close: () => void } {
-  const d = mkdtempSync(join(tmpdir(), 'hq-pick-'));
+// Another box of its own: settings on top of the test ones, and engine options.
+function otherBox(over: Partial<Settings> = {}, opts: { practicePlanner?: boolean } = {}): { hq: Hq; engine: Engine; close: () => void } {
+  const d = mkdtempSync(join(tmpdir(), 'hq-box-'));
   const settings: Settings = {
     ...structuredClone(DEFAULT_SETTINGS),
     data_dir: join(d, 'data'),
@@ -254,6 +254,7 @@ function plannerBox(): { hq: Hq; engine: Engine; close: () => void } {
     plan_autostart_seconds: 3600,
     backup: { enabled: false, time: '03:30', keep: 14, dir: '' },
     teammates: [mock],
+    ...over,
   };
   const secrets: Secrets = {
     ownerToken: null, grokbotWebhookUrl: null, grokbotToken: null, grokApiKey: null, grokApiBase: 'http://grok.invalid',
@@ -261,13 +262,13 @@ function plannerBox(): { hq: Hq; engine: Engine; close: () => void } {
   };
   const store = new Store(settings.data_dir);
   const box: Hq = { settings, secrets, store, bus: new Bus(store) };
-  const e = new Engine(box, { tickMs: 500, practicePlanner: true });
+  const e = new Engine(box, { tickMs: 500, ...opts });
   e.start();
   return { hq: box, engine: e, close: () => { e.stop(); rmSync(d, { recursive: true, force: true }); } };
 }
 
 test('an ask that names no project: the planner picks one from the briefs, and the card says which', async () => {
-  const b = plannerBox();
+  const b = otherBox({}, { practicePlanner: true }); // its practice teammate really plans
   try {
     b.hq.store.upsertProject({ id: 'pm', name: 'PM', brief: 'The trading bot.' });
     b.hq.store.upsertProject({ id: 'ltsg', name: 'LTSG', brief: 'The desk and switchboard (pick me).' });
@@ -315,4 +316,111 @@ test('with no planner it says the project is a guess, and he can move it with on
   assert.match(again.question, /^Go ahead with/);
   assert.ok(hq.store.listEvents({ item_id: item.id }).some(e => e.type === 'item.moved' && e.actor === 'owner'));
   engine.itemAction(item.id, 'cancel');
+});
+
+// ---- 5. the checks as the runner ----
+// A fake sudo (no real sudo, no second user): records how it's called, refuses
+// while a file says so, and otherwise starts the command like sudo without a terminal.
+
+const FAKE_SUDO = (log: string, home: string, denyFile: string): string => `#!/usr/bin/env node
+const { appendFileSync, existsSync } = require('node:fs');
+const { spawn } = require('node:child_process');
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv, envKeys: Object.keys(process.env).sort() }) + '\\n');
+if (existsSync(${JSON.stringify(denyFile)})) { process.stderr.write('sudo: a password is required\\n'); process.exit(1); }
+let i = 0;
+const want = s => { if (argv[i] !== s) { process.stderr.write('sudo: fake sudo expected ' + s + ' at ' + i + '\\n'); process.exit(1); } i++; };
+want('-n'); want('-u'); const user = argv[i++];
+let keep = [];
+if (argv[i] && argv[i].startsWith('--preserve-env=')) keep = argv[i++].slice('--preserve-env='.length).split(',');
+want('--');
+const [cmd, ...rest] = argv.slice(i);
+if (!cmd || !cmd.startsWith('/')) { process.stderr.write('sudo: ' + cmd + ': command not found\\n'); process.exit(1); }
+const env = { HOME: ${JSON.stringify(home)}, USER: user, LOGNAME: user };
+for (const k of keep) if (process.env[k] !== undefined) env[k] = process.env[k];
+const child = spawn(cmd, rest, { stdio: 'inherit', env });
+for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => { try { child.kill(s); } catch {} });
+child.on('error', e => { process.stderr.write('sudo: ' + e.message + '\\n'); process.exit(1); });
+child.on('exit', (code, sig) => { if (sig) { process.removeAllListeners(sig); process.kill(process.pid, sig); } else process.exit(code ?? 1); });
+`;
+
+function fakeSudo(): { sudo: string; log: string; deny: string; home: string; calls: () => { argv: string[]; envKeys: string[] }[] } {
+  const d = mkdtempSync(join(tmpdir(), 'hq-sudo-'));
+  const log = join(d, 'sudo.log');
+  const home = join(d, 'runner-home');
+  mkdirSync(home);
+  const deny = join(d, 'deny');
+  const sudo = join(d, 'sudo');
+  writeFileSync(sudo, FAKE_SUDO(log, home, deny));
+  chmodSync(sudo, 0o755);
+  return { sudo, log, deny, home, calls: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : []) };
+}
+
+test('checks run as the runner through sudo, with the box secrets left out and the same results', async () => {
+  const { runChecks, describeChecks } = await import('../src/engine/checks.ts');
+  const { resolveBin } = await import('../src/adapters/runas.ts');
+  const f = fakeSudo();
+  const as = { user: 'hq-runner', sudo: f.sudo, group: '', pkill: resolveBin('pkill'), shell: '/bin/bash' };
+  const wt = mkdtempSync(join(tmpdir(), 'hq-wt-'));
+  process.env.HQ_OWNER_TOKEN = 'box-secret';
+  try {
+    const ok = await runChecks(['echo "as=$USER home=$HOME ci=$CI token=${HQ_OWNER_TOKEN:-none}" && pwd'], wt, 30_000, as);
+    assert.equal(ok.passed, true);
+    assert.match(ok.results[0].output_tail, new RegExp(`as=hq-runner home=${f.home} ci=1 token=none`));
+    assert.match(ok.results[0].output_tail, new RegExp(wt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'in the worktree');
+    const call = f.calls()[0];
+    assert.deepEqual(call.argv.slice(0, 3), ['-n', '-u', 'hq-runner']);
+    assert.match(call.argv[3], /^--preserve-env=/);
+    assert.ok(!call.argv[3].includes('HQ_OWNER_TOKEN'), 'the box secret is never passed');
+    assert.ok(call.argv[3].split(',').includes('CI'));
+    assert.deepEqual(call.argv.slice(4, 7), ['--', '/bin/bash', '-lc']);
+    assert.ok(!call.argv.some(a => a.includes('box-secret')), 'no value on the command line');
+
+    const bad = await runChecks(['echo "2 failing"; exit 3'], wt, 30_000, as);
+    assert.equal(bad.passed, false);
+    assert.equal(bad.refused, undefined, "a failing check is the work's, not sudo's");
+    assert.equal(bad.results[0].exit, 3);
+    assert.match(describeChecks(bad), /FAILED: echo "2 failing"; exit 3 \(.*exit 3\)/, 'reported the same way as before');
+
+    // The wall clock still stops what the check started, through sudo.
+    const slow = await runChecks(['sleep 30'], wt, 600, as);
+    assert.equal(slow.passed, false);
+    assert.match(slow.results[0].output_tail, /stopped after/);
+    assert.ok(slow.results[0].seconds < 10);
+
+    writeFileSync(f.deny, '');
+    const refused = await runChecks(['true'], wt, 30_000, as);
+    assert.equal(refused.passed, false);
+    assert.equal(refused.refused, 'sudo: a password is required');
+  } finally {
+    delete process.env.HQ_OWNER_TOKEN;
+    rmSync(wt, { recursive: true, force: true });
+  }
+});
+
+test('with the runner set, the engine runs the checks as the runner; if sudo refuses, the checks wait (one alarm) and run once it works', async () => {
+  const { resolveBin } = await import('../src/adapters/runas.ts');
+  const f = fakeSudo();
+  writeFileSync(f.deny, ''); // sudo isn't set up yet
+  const b = otherBox({ runner: { user: 'hq-runner', sudo: f.sudo, group: '', pkill: resolveBin('pkill'), check_shell: '/bin/bash' } });
+  try {
+    b.hq.store.upsertProject({ id: 'demo', name: 'Demo', repo_path: makeRepo(`runner-${Date.now()}`), default_branch: 'main', checks: ['test -f MOCK_NOTES.md'], merge: 'owner' });
+    const alarm = await waitFor('runner alarm', () => b.hq.store.listEvents({ limit: 200 }).find(e => e.type === 'runner.unavailable'));
+    assert.match(alarm.summary, /can't start the checks as hq-runner/);
+    assert.match(String(alarm.data.sudoers), /NOPASSWD:SETENV: \/bin\/bash, /, 'the sudoers line it needs names the check shell');
+
+    // The practice teammate runs as the box; its checks are the runner's.
+    const item = b.engine.launch({ project_id: 'demo', teammate: 'mock', title: 'Checked as the runner', body: 'do it' });
+    await waitFor('checks held', () => b.hq.store.listEvents({ item_id: item.id }).find(e => e.type === 'item.waiting' && e.data.checks_held));
+    assert.equal(b.hq.store.getItem(item.id)!.state, 'checking', 'the work is kept; only the checks wait');
+    assert.equal(b.hq.store.getItem(item.id)!.failures, 0, 'not counted against the teammate');
+    assert.equal(b.hq.store.listEvents({ limit: 500 }).filter(e => e.type === 'runner.unavailable').length, 1, 'one alarm');
+
+    rmSync(f.deny);
+    b.engine.control('resume', 'desk');
+    const card = await waitFor('merge card', () => b.hq.store.listDecisions({ status: 'open', item_id: item.id }).find(d => d.kind === 'merge'), 20_000);
+    assert.match(card.facts, /Checks: 1 passed/);
+    assert.ok(f.calls().some(c => c.argv.includes('-lc') && c.argv.includes('test -f MOCK_NOTES.md')), 'the check ran through sudo');
+    assert.equal(b.hq.store.listRuns({ item_id: item.id }).filter(r => r.role === 'builder').length, 1, 'the work itself was not redone');
+  } finally { b.close(); }
 });

@@ -3,13 +3,20 @@
 // for a retry), with the output tail kept so the next attempt can read it.
 import { spawn } from 'node:child_process';
 import { withoutSecrets } from '../adapters/proc.ts';
+import { asRunner, stopAsRunner, sudoRefusal } from '../adapters/runas.ts';
+import type { RunAs } from '../adapters/runas.ts';
 
-export interface CheckResult { cmd: string; ok: boolean; exit: number | null; output_tail: string; seconds: number }
-export interface ChecksOutcome { passed: boolean; results: CheckResult[]; note?: string }
+// `refused`: sudo turned the check away before it ran (the runner isn't set up for it),
+// so the result says nothing about the work.
+export interface CheckResult { cmd: string; ok: boolean; exit: number | null; output_tail: string; seconds: number; refused?: string }
+export interface ChecksOutcome { passed: boolean; results: CheckResult[]; note?: string; refused?: string }
+
+// With a runner, each check runs as `sudo -n -u <user> --preserve-env=<names> -- <shell> -lc <cmd>`.
+export type ChecksAs = RunAs & { shell: string };
 
 const TAIL = 8192;
 
-export function runOne(cmd: string, cwd: string, timeoutMs: number): Promise<CheckResult> {
+export function runOne(cmd: string, cwd: string, timeoutMs: number, as: ChecksAs | null = null): Promise<CheckResult> {
   const started = Date.now();
   return new Promise(resolveCheck => {
     let out = '';
@@ -17,31 +24,39 @@ export function runOne(cmd: string, cwd: string, timeoutMs: number): Promise<Che
     // Checks run code the team wrote, so none of the box's secrets go with them.
     const env: NodeJS.ProcessEnv = { ...withoutSecrets(process.env), CI: '1' };
     for (const k of Object.keys(env)) if (/^(HQ_|GROK|TELEGRAM_)/.test(k)) delete env[k];
-    const child = spawn('bash', ['-lc', cmd], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const w = as ? asRunner(as, as.shell, ['-lc', cmd], env) : { bin: 'bash', args: ['-lc', cmd], env };
+    let alive = true;
+    const child = spawn(w.bin, w.args, { cwd, env: w.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const add = (c: Buffer): void => { out += c.toString('utf8'); if (out.length > TAIL * 4) out = out.slice(-TAIL); };
     child.stdout.on('data', add);
     child.stderr.on('data', add);
     const timer = setTimeout(() => {
       timedOut = true;
-      try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ }
+      // As the runner, the box can't signal its processes: sudo passes the signal on, pkill gets the rest.
+      if (as && child.pid) stopAsRunner(as, child.pid, 'KILL', alive);
+      else { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } }
     }, timeoutMs);
     timer.unref();
     const end = (code: number | null, err?: string): void => {
+      alive = false;
       clearTimeout(timer);
       const tail = (out + (err ? `\n${err}` : '') + (timedOut ? `\n(stopped after ${Math.round(timeoutMs / 60000)} min)` : '')).slice(-TAIL);
-      resolveCheck({ cmd, ok: code === 0 && !timedOut, exit: code, output_tail: tail, seconds: Math.round((Date.now() - started) / 100) / 10 });
+      // sudo's own refusal comes first in the output, before the check could print anything.
+      const refused = as && code !== 0 ? sudoRefusal(out.split('\n').slice(0, 3).join('\n')) : null;
+      resolveCheck({ cmd, ok: code === 0 && !timedOut, exit: code, output_tail: tail, seconds: Math.round((Date.now() - started) / 100) / 10, ...(refused ? { refused } : {}) });
     };
     child.on('error', e => end(null, e.message));
     child.on('close', code => end(code));
   });
 }
 
-export async function runChecks(cmds: string[], cwd: string, timeoutMs = 30 * 60_000): Promise<ChecksOutcome> {
+export async function runChecks(cmds: string[], cwd: string, timeoutMs = 30 * 60_000, as: ChecksAs | null = null): Promise<ChecksOutcome> {
   if (!cmds.length) return { passed: true, results: [], note: 'no checks set up for this project' };
   const results: CheckResult[] = [];
   for (const cmd of cmds) {
-    const r = await runOne(cmd, cwd, timeoutMs);
+    const r = await runOne(cmd, cwd, timeoutMs, as);
     results.push(r);
+    if (r.refused) return { passed: false, results, refused: r.refused };
     if (!r.ok) return { passed: false, results };
   }
   return { passed: true, results };
