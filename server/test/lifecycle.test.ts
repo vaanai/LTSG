@@ -216,3 +216,24 @@ test('retrying a split item retries its pieces that failed, not the whole ask as
   await waitFor('parent done', () => state(parent.id) === 'done');
   assert.equal(store.listRuns({ item_id: parent.id, limit: 10 }).length, 0);
 });
+
+test('a split item with a failed piece is failed (his to look at), and done once that piece lands', async () => {
+  const { store } = hq;
+  const pieces = [
+    { title: 'landed piece', teammate: 'mock', model: 'mock', effort: 'high', brief: 'ok', done_when: '', risks: [] },
+    { title: 'failed piece', teammate: 'mock', model: 'mock', effort: 'high', brief: 'bad', done_when: '', risks: [] },
+    { title: 'dropped piece', teammate: 'mock', model: 'mock', effort: 'high', brief: 'later', done_when: '', risks: [] },
+  ];
+  const parent = store.createItem({ project_id: 'auto', title: 'Three pieces', body: 'all', kind: 'research', state: 'running', teammate: 'mock', model: 'mock', effort: 'high', plan: { kind: 'research', summary: '', pieces } });
+  const mk = (p: typeof pieces[number], st: string) => store.createItem({ project_id: 'auto', parent_id: parent.id, title: p.title, body: 'mock:question', kind: 'research', state: st as any, teammate: 'mock', model: 'mock', effort: 'high', failures: st === 'failed' ? 4 : 0, plan: { kind: 'research', summary: '', pieces: [p] } });
+  mk(pieces[0], 'done');
+  const bad = mk(pieces[1], 'failed');
+  const dropped = mk(pieces[2], 'stuck');
+  engine.itemAction(dropped.id, 'cancel');
+  assert.equal(state(parent.id), 'failed', 'one piece done is not enough when another failed');
+  assert.ok(hq.store.listEvents({ item_id: parent.id }).some(e => e.type === 'item.failed' && /1 of 3 pieces/.test(e.summary)));
+  // He retries the failed piece on its own; when it lands, the parent is done (the cancelled one doesn't hold it back).
+  engine.itemAction(bad.id, 'retry');
+  await waitFor('piece done', () => state(bad.id) === 'done');
+  await waitFor('parent done', () => state(parent.id) === 'done');
+});

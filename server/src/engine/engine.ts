@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path';
 import type { Hq } from './hq.ts';
 import { log } from './hq.ts';
 import { ROOT } from '../config.ts';
-import type { Item, Run, Decision, DecisionOption, Project, Plan, Handoff, Importance, Risk, Note, HqEvent, ItemKind } from '../types.ts';
+import type { Item, Run, Decision, DecisionOption, Project, Plan, Handoff, Importance, Risk, Note, HqEvent, ItemKind, ItemState } from '../types.ts';
 import type {
   EngineApi, AskOpts, LaunchOpts, ItemAction, ControlAction, Board, ItemSummary, ItemDetail, TeamView, SinceView, TeamOps, RecordRow,
 } from './contract.ts';
@@ -558,17 +558,26 @@ export class Engine implements EngineApi {
     this.kick();
   }
 
-  // A split item finishes when its pieces do.
+  // A split item finishes when its pieces do: done when every piece is done or was called
+  // off (cancelled, or undone by him) and at least one is done; failed, and so his to look
+  // at, when any piece failed. A failed parent is looked at again when a piece retried on
+  // its own lands, so it doesn't stay failed after the work is in.
   private updateParent(parentId: number | null): void {
     if (!parentId) return;
     const parent = this.hq.store.getItem(parentId);
-    if (!parent || (parent.plan?.pieces.length ?? 0) < 2 || FINAL_STATES.includes(parent.state)) return;
+    if (!parent || (parent.plan?.pieces.length ?? 0) < 2) return;
+    if (FINAL_STATES.includes(parent.state) && parent.state !== 'failed') return;
     const kids = this.hq.store.listItems({ parent_id: parentId, limit: 100 });
     if (!kids.length || kids.some(k => !FINAL_STATES.includes(k.state))) return;
     const ok = kids.filter(k => k.state === 'done');
+    const bad = kids.filter(k => k.state === 'failed');
+    const state: ItemState = bad.length ? 'failed' : ok.length ? 'done' : 'cancelled';
+    if (state === parent.state) return;
     const result = kids.map(k => `#${k.id} ${k.title}: ${k.state}${k.result ? `. ${line(k.result, 300)}` : ''}`).join('\n');
-    const p = this.set(parentId, { state: ok.length ? 'done' : 'failed', result });
-    this.emit(p, ok.length ? 'item.done' : 'item.failed', ok.length ? `All pieces of #${p.id} finished: ${p.title}` : `None of the pieces of #${p.id} landed: ${p.title}`, 'notable');
+    const p = this.set(parentId, { state, result });
+    if (state === 'done') this.emit(p, 'item.done', `All pieces of #${p.id} finished: ${p.title}`, 'notable');
+    else if (state === 'failed') this.emit(p, 'item.failed', bad.length === kids.length ? `None of the pieces of #${p.id} landed: ${p.title}` : `${bad.length} of ${kids.length} pieces of #${p.id} didn't land, so it waits for you: ${p.title}`, 'notable', { failed: bad.map(k => k.id) });
+    else this.emit(p, 'item.cancelled', `Every piece of #${p.id} was called off: ${p.title}`, 'info');
     this.updateParent(p.parent_id);
   }
 
