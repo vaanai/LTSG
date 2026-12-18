@@ -57,7 +57,8 @@ The demo build runs the same fake box as the mock server *inside the page*
 pending states show. Routes live after a `#` and asset paths are relative, so
 `dist-demo/` works from any folder of any static host (GitHub Pages, `npx serve`).
 A calm ribbon says it's a demo; **Reset** starts it over (the fake box lives in
-the tab's memory, so a reload is a fresh box). The normal build never includes
+the tab's memory, so a reload is a fresh box) and **Start empty** shows the
+first run (no projects yet; **Full company** goes back). The normal build never includes
 any of it: `VITE_DEMO` is only set by `--mode demo` (`.env.demo`).
 
 ## Build

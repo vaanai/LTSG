@@ -6,7 +6,10 @@
 import { createMockBox, type MockBox, type MockEvent } from '../../dev/mock-box.mjs';
 import settings from '../../../config/hq.settings.example.json';
 
-const box: MockBox = createMockBox({ settings });
+// "Start empty" shows the first run (no projects yet); kept for this tab only.
+const EMPTY_KEY = 'ltsg.demo.empty';
+const empty = sessionStorage.getItem(EMPTY_KEY) === '1';
+const box: MockBox = createMockBox({ settings, empty });
 const LATENCY_MS = 120; // a little, so pending states show the way they would on the phone
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -115,12 +118,20 @@ function installRibbon(): void {
   reset.textContent = 'Reset';
   reset.title = 'Start the demo over';
   // The box lives in this page's memory, so a fresh load is a fresh box.
-  reset.addEventListener('click', () => {
+  const restart = (asEmpty: boolean) => {
     box.stop();
+    if (asEmpty) sessionStorage.setItem(EMPTY_KEY, '1'); else sessionStorage.removeItem(EMPTY_KEY);
     location.hash = '#/';
     location.reload();
-  });
-  bar.append(text, reset);
+  };
+  reset.addEventListener('click', () => restart(empty));
+  const other = document.createElement('button');
+  other.type = 'button';
+  other.className = 'demo-reset';
+  other.textContent = empty ? 'Full company' : 'Start empty';
+  other.title = empty ? 'Back to the company with work in flight' : 'See the first run: no projects yet';
+  other.addEventListener('click', () => restart(!empty));
+  bar.append(text, reset, other);
   document.body.prepend(bar);
   document.documentElement.classList.add('is-demo');
 }
