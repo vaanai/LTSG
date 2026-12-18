@@ -1,0 +1,1359 @@
+// The engine: turns asks into plans, plans into runs, runs into checked and
+// merged work, and keeps the owner's inbox honest. Event-driven: things move
+// the moment something happens; a 30-second tick only catches what slipped.
+//
+// The only things enforced in code are the ones that can't be taken back:
+// money, posting in his name, secrets, irreversible deletes. Everything else
+// is the team's judgment, and what happened is recorded so they can learn.
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Hq } from './hq.ts';
+import { log } from './hq.ts';
+import { ROOT } from '../config.ts';
+import type { Item, Run, Decision, DecisionOption, Project, Plan, Handoff, Importance, Risk, Note, HqEvent, ItemKind } from '../types.ts';
+import type {
+  EngineApi, AskOpts, LaunchOpts, ItemAction, ControlAction, Board, ItemSummary, ItemDetail, TeamView, SinceView, TeamOps,
+} from './contract.ts';
+import type { RunResult } from '../adapters/types.ts';
+import type { AdapterDeps } from '../adapters/index.ts';
+import { requestRestart } from '../lifecycle.ts';
+import { Runner } from './runner.ts';
+import { Views, FINAL_STATES } from './views.ts';
+import * as git from './git.ts';
+import { runChecks, describeChecks, failureOutput } from './checks.ts';
+import type { ChecksOutcome } from './checks.ts';
+import { plannerPrompt, parsePlan, normalizePlan, heuristicPlan } from './planner.ts';
+import type { Piece } from './planner.ts';
+import { contextPack, continuationPrompt, reviewerPrompt, parseVerdict, describeVerdict } from './context.ts';
+import type { Verdict } from './context.ts';
+import {
+  EngineError, loadPrompt, line, tail, teammate, startable, firstBuilder, otherVendor, strongerEffort, atLeast,
+  isRisky, cardRisk, RISKY,
+} from './util.ts';
+
+const TICK_MS = 30_000;
+const CHECK_TIMEOUT_MS = 30 * 60_000;
+const WAITING_LONG_MS = 24 * 3600_000;
+const ACTIVE_STATES = ['new', 'planning', 'waiting_owner', 'queued', 'running', 'checking', 'review', 'stuck', 'unverified'];
+
+// What to say to a teammate when its item starts again.
+type NextKind = 'checks' | 'owner' | 'answer' | 'restart' | 'stall' | 'conflict' | 'denied' | 'retry';
+interface Next {
+  kind: NextKind;
+  body: string;
+  warm: boolean;               // continue the same session if possible
+  role: 'builder' | 'retry';
+  teammate?: string;
+  model?: string;
+  effort?: string;
+}
+
+// Best of N: parallel attempts on separate worktrees; the checks pick the winner.
+interface Member { runId: number; teammate: string; model: string; effort: string; worktree: string; branch: string; state: 'running' | 'checking' | 'passed' | 'failed' | 'lost'; size: number; run?: Run; checks?: ChecksOutcome; why?: string }
+interface Group { itemId: number; members: Member[]; decided: boolean }
+
+type PlanX = Plan & { owner_review?: boolean };
+
+export interface EngineOptions {
+  adapters?: Partial<AdapterDeps>;   // inject fetch for the Grok cloud adapter in tests
+  tickMs?: number;
+  promptsDir?: string;
+}
+
+export class Engine implements EngineApi {
+  private hq: Hq;
+  private runner: Runner;
+  private views: Views;
+  private opts: EngineOptions;
+  private timer: NodeJS.Timeout | null = null;
+  private kickPending = false;
+  private stopping = false;
+  private starting = new Set<number>();          // items whose run is being set up
+  private planning = new Set<number>();          // items with a planner run in flight
+  private groups = new Map<number, Group>();
+  private cancelReasons = new Map<number, 'stall' | 'owner' | 'lost' | 'checks'>();
+  private quietAlarmed = new Set<number>();
+  private cardTimers = new Map<number, NodeJS.Timeout>();
+  private unsubscribe: (() => void) | null = null;
+  ops: TeamOps;
+
+  constructor(hq: Hq, opts: EngineOptions = {}) {
+    this.hq = hq;
+    this.opts = opts;
+    this.runner = new Runner(hq, { secrets: hq.secrets, ...opts.adapters });
+    this.views = new Views(hq, { activeRuns: () => this.runner.activeRuns(), latestLine: id => this.runner.latestLine(id) });
+    this.ops = this.makeOps();
+  }
+
+  // ================= lifecycle =================
+
+  start(): void {
+    this.stopping = false;
+    this.recover();
+    this.unsubscribe = this.hq.bus.on(e => this.onEvent(e));
+    this.timer = setInterval(() => this.tick(), this.opts.tickMs ?? TICK_MS);
+    this.timer.unref();
+    for (const d of this.hq.store.listDecisions({ status: 'open', limit: 1000 })) this.armCardTimer(d);
+    this.tick();
+  }
+
+  stop(): void {
+    this.stopping = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.unsubscribe?.();
+    for (const t of this.cardTimers.values()) clearTimeout(t);
+    this.cardTimers.clear();
+    // Stop child processes; the next start() picks their items up again.
+    this.runner.cancelAll();
+  }
+
+  mintRunToken(teammateId: string, runId: number): string { return this.runner.mintRunToken(teammateId, runId); }
+  callerForRunToken(token: string): string | null { return this.runner.callerForRunToken(token); }
+
+  // Runs a previous process left behind become failed and their items pick up again.
+  private recover(): void {
+    const { store } = this.hq;
+    const left = store.listRuns({ statuses: ['running', 'starting'], limit: 5000 }).filter(r => r.adapter !== 'pull');
+    for (const r of left) store.updateRun(r.id, { status: 'failed', error: 'box restarted', ended_at: new Date().toISOString() });
+    for (const item of store.listItems({ states: ['planning', 'running', 'checking'], limit: 5000 })) {
+      if (item.state === 'planning') { store.updateItem(item.id, { state: 'new' }); continue; }
+      const pullRun = store.listRuns({ item_id: item.id, statuses: ['running'], limit: 1 })[0];
+      if (pullRun?.adapter === 'pull') continue; // a pull teammate still has it
+      if (item.state === 'checking') {
+        const work = this.lastWorkRun(item.id, true);
+        if (work && item.worktree && existsSync(item.worktree)) { void this.checkStage(item.id, work).catch(err => this.boxProblem(item, 'checks', err)); continue; }
+      }
+      const piece = this.piece(item);
+      const groupLost = (piece?.attempts ?? 1) > 1 && !item.worktree;
+      this.setNext(item.id, { kind: 'restart', body: '', warm: !groupLost, role: 'builder' });
+      store.updateItem(item.id, { state: 'queued' });
+      this.emit(item, 'item.requeued', `#${item.id} picks up again after the box restarted`, 'info');
+    }
+    if (left.length) log('info', `recovered ${left.length} run(s) from before the restart`);
+  }
+
+  private tick(): void {
+    if (this.stopping) return;
+    try {
+      this.expireCards();
+      this.heartbeat();
+      this.waitingLong();
+      this.planWaiting();
+      this.dispatch();
+    } catch (err) { log('error', 'engine tick failed', err); }
+  }
+
+  private kick(): void {
+    if (this.kickPending || this.stopping) return;
+    this.kickPending = true;
+    setImmediate(() => { this.kickPending = false; try { this.dispatch(); } catch (err) { log('error', 'dispatch failed', err); } });
+  }
+
+  private onEvent(e: HqEvent): void {
+    if (e.type === 'github.push_to_main') this.offerRevertPush(e);
+  }
+
+  // ================= small helpers =================
+
+  private emit(item: Item | null, type: string, summary: string, importance: Importance = 'info', data: Record<string, unknown> = {}, actor = 'box', run_id: number | null = null): void {
+    this.hq.bus.emit({ type, summary, importance, actor, project_id: item?.project_id ?? null, item_id: item?.id ?? null, run_id, data });
+  }
+
+  private item(id: number): Item {
+    const i = this.hq.store.getItem(id);
+    if (!i) throw new EngineError(404, `item ${id} not found`);
+    return i;
+  }
+
+  private project(id: string): Project {
+    const p = this.hq.store.getProject(id);
+    if (!p) throw new EngineError(404, `unknown project ${id}`);
+    return p;
+  }
+
+  private set(id: number, patch: Partial<Item>): Item { return this.hq.store.updateItem(id, patch); }
+
+  private piece(item: Item): Piece | null { return (item.plan?.pieces?.[0] as Piece | undefined) ?? null; }
+
+  private kv<T>(key: string): T | null {
+    const v = this.hq.store.getKv(key);
+    if (!v) return null;
+    try { return JSON.parse(v) as T; } catch { return null; }
+  }
+  private setKv(key: string, v: unknown): void { this.hq.store.setKv(key, v === null ? '' : JSON.stringify(v)); }
+
+  private setNext(id: number, n: Next | null): void { this.setKv(`next:${id}`, n); }
+  private getNext(id: number): Next | null { return this.kv<Next>(`next:${id}`); }
+
+  private note(item: Item | null, project_id: string | null, kind: Note['kind'], body: string, author = 'box', run_id: number | null = null): Note {
+    return this.hq.store.addNote({ project_id: item?.project_id ?? project_id, item_id: item?.id ?? null, run_id, author, kind, body });
+  }
+
+  private lastWorkRun(itemId: number, succeededOnly = false): Run | null {
+    return this.hq.store.listRuns({ item_id: itemId, limit: 50 })
+      .find(r => (r.role === 'builder' || r.role === 'retry' || r.role === 'researcher') && (!succeededOnly || r.status === 'succeeded')) ?? null;
+  }
+
+  private worktreeBase(item: Item): string {
+    return join(this.hq.settings.data_dir, 'worktrees', item.project_id, String(item.id));
+  }
+
+  // Code work gets a branch; questions and research get a read-only snapshot.
+  private branchWork(item: Item, project: Project): boolean {
+    return (item.kind === 'change' || item.kind === 'hunt') && git.isRepo(project.repo_path);
+  }
+
+  private boxProblem(item: Item | null, what: string, err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    log('error', `${what} failed${item ? ` on #${item.id}` : ''}`, err);
+    this.emit(item, 'box.problem', `The box hit a problem with ${what}${item ? ` on #${item.id}` : ''}: ${line(msg, 200)}`, 'alarm', { what });
+  }
+
+  private isTheBox(project: Project): boolean {
+    if (!project.repo_path) return false;
+    try { return realpathSync(project.repo_path) === realpathSync(ROOT); } catch { return false; }
+  }
+
+  // ================= cards =================
+
+  private openCard(d: {
+    item?: Item | null; project_id?: string | null; kind: Decision['kind']; question: string; facts: string; options: DecisionOption[];
+    default_key?: string | null; risk?: Risk; timeout_ms?: number | null; asked_by?: string; data?: unknown; group_key?: string;
+  }): Decision {
+    const risk = d.risk ?? 'reversible';
+    // Only reversible cards with a default ever act by themselves.
+    const timeout = risk === 'reversible' && d.default_key && d.timeout_ms ? new Date(Date.now() + d.timeout_ms).toISOString() : null;
+    const card = this.hq.store.createDecision({
+      item_id: d.item?.id ?? null, project_id: d.item?.project_id ?? d.project_id ?? null, kind: d.kind, question: d.question, facts: d.facts,
+      options: d.options, default_key: d.default_key ?? null, risk, timeout_at: timeout, asked_by: d.asked_by ?? 'box', group_key: d.group_key ?? null,
+    });
+    if (d.data !== undefined) this.setKv(`card:${card.id}`, d.data);
+    this.hq.bus.emit({
+      type: 'decision.opened', importance: 'needs_owner', actor: d.asked_by ?? 'box', project_id: card.project_id, item_id: card.item_id,
+      summary: d.question, data: { decision_id: card.id, kind: card.kind, risk },
+    });
+    this.armCardTimer(card);
+    return card;
+  }
+
+  private armCardTimer(d: Decision): void {
+    if (!d.timeout_at || d.status !== 'open' || d.risk !== 'reversible') return;
+    const ms = Date.parse(d.timeout_at) - Date.now();
+    if (ms > 15 * 60_000) return; // the tick catches long ones
+    const t = setTimeout(() => { this.cardTimers.delete(d.id); this.expireCards(); }, Math.max(0, ms) + 50);
+    t.unref();
+    this.cardTimers.set(d.id, t);
+  }
+
+  private expireCards(): void {
+    const now = new Date().toISOString();
+    for (const d of this.hq.store.listDecisions({ status: 'open', limit: 1000 })) {
+      if (d.timeout_at && d.timeout_at <= now && d.risk === 'reversible' && d.default_key) {
+        try { this.answer(d.id, d.default_key, null, 'timer'); } catch (err) { log('warn', `card ${d.id} could not act on its default`, err); }
+      }
+    }
+  }
+
+  private withdrawCards(itemId: number, kinds?: Decision['kind'][]): void {
+    for (const d of this.hq.store.listDecisions({ status: 'open', item_id: itemId })) {
+      if (kinds && !kinds.includes(d.kind)) continue;
+      this.hq.store.updateDecision(d.id, { status: 'withdrawn', answered_at: new Date().toISOString() });
+      this.hq.bus.emit({ type: 'decision.withdrawn', importance: 'info', project_id: d.project_id, item_id: d.item_id, summary: `No longer needed: ${d.question}`, data: { decision_id: d.id } });
+    }
+  }
+
+  // ================= asking and planning =================
+
+  ask(text: string, opts: AskOpts): Item {
+    const body = String(text ?? '').trim();
+    if (!body) throw new EngineError(400, 'say what you want');
+    const title = line(body.split('\n')[0], 90);
+    return this.createAndPlan(title, body, opts);
+  }
+
+  private createAndPlan(title: string, body: string, opts: AskOpts): Item {
+    const project = this.resolveProject(body, opts.project_id);
+    const item = this.hq.store.createItem({
+      project_id: project.id, title, body, source: opts.source, outside_text: opts.outside_text ? 1 : 0,
+      parent_id: opts.parent_id ?? null, priority: opts.priority ?? 0, state: 'new',
+    });
+    const fromTeam = opts.source !== 'owner' && opts.source !== 'grokbot';
+    this.emit(item, 'item.created', fromTeam ? `New follow-up from ${opts.actor ?? opts.source}: ${title}` : `New: ${title}`, fromTeam ? 'notable' : 'info', { source: opts.source }, opts.actor ?? opts.source);
+    void this.plan(item.id);
+    return item;
+  }
+
+  private resolveProject(text: string, id?: string): Project {
+    const { store } = this.hq;
+    if (id) return this.project(id);
+    const projects = store.listProjects();
+    const lower = text.toLowerCase();
+    const named = projects.find(p => [p.id, p.name].some(n => n && n.length > 1 && new RegExp(`(^|[^a-z0-9])${n.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`).test(lower)));
+    if (named) return named;
+    const recent = store.db.prepare('SELECT project_id FROM items ORDER BY last_event_at DESC LIMIT 1').get() as { project_id?: string } | undefined;
+    if (recent?.project_id) { const p = store.getProject(recent.project_id); if (p) return p; }
+    if (projects.length) return projects[0];
+    return store.getProject('inbox') ?? store.upsertProject({ id: 'inbox', name: 'Inbox', brief: 'Anything that does not belong to a project yet.' });
+  }
+
+  // Starts a planner run, or plans by heuristic when no planner can run.
+  private async plan(itemId: number): Promise<void> {
+    if (this.planning.has(itemId) || this.stopping) return;
+    if (this.hq.store.getKv('paused') === '1') return; // planned when the box resumes
+    const { settings, store } = this.hq;
+    let item = this.item(itemId);
+    const project = this.project(item.project_id);
+    this.planning.add(itemId);
+    item = this.set(itemId, { state: 'planning' });
+    try {
+      const cfg = settings.planner;
+      const t = teammate(settings, cfg.teammate);
+      let plan: Plan | null = null;
+      if (t && startable(t) && t.adapter !== 'mock') {
+        const prompt = plannerPrompt({
+          item, project, projects: store.listProjects(), team: settings.teammates.filter(x => x.enabled && (x.adapter !== 'mock' || !firstBuilder(settings) || firstBuilder(settings)?.adapter === 'mock')),
+          outcomes: this.views.outcomesDigest(), lessons: store.listNotes({ project_id: project.id, kind: 'lesson', limit: 10 }),
+          ownerNotes: store.listNotes({ item_id: item.id, kind: 'owner', limit: 20 }).reverse(),
+        });
+        this.emit(item, 'item.planning', `Planning #${item.id}: ${item.title}`, 'info');
+        try {
+          const { done } = this.runner.start({
+            item, project, teammate: t, role: 'planner', model: cfg.model, effort: cfg.effort, prompt,
+            system: `${loadPrompt('company', this.opts.promptsDir)}\n\n${loadPrompt('planner', this.opts.promptsDir)}`,
+            cwd: project.repo_path && existsSync(project.repo_path) ? project.repo_path : settings.data_dir, teamTools: true,
+          });
+          const { run, result } = await done;
+          const raw = parsePlan(result.result_text);
+          if (raw) plan = normalizePlan(raw, settings);
+          else this.note(item, null, 'context', `The planner's answer couldn't be read (${result.status}${result.error ? `: ${line(result.error, 200)}` : ''}), so the box made a simple plan.`, 'box', run.id);
+        } catch (err) {
+          this.note(item, null, 'context', `The planner couldn't start (${err instanceof Error ? err.message : String(err)}), so the box made a simple plan.`);
+        }
+      }
+      if (this.stopping) return;
+      item = this.item(itemId);
+      if (item.state !== 'planning') return; // cancelled meanwhile
+      this.applyPlan(item, plan ?? heuristicPlan(item, settings));
+    } catch (err) {
+      this.boxProblem(item, 'planning', err);
+      this.set(itemId, { state: 'stuck' });
+    } finally {
+      this.planning.delete(itemId);
+    }
+  }
+
+  // Re-plans anything left new (after a pause or a restart).
+  private planWaiting(): void {
+    if (this.hq.store.getKv('paused') === '1') return;
+    for (const i of this.hq.store.listItems({ states: ['new'], limit: 100 })) if (!this.planning.has(i.id)) void this.plan(i.id);
+  }
+
+  private applyPlan(item: Item, plan: Plan): void {
+    const { settings } = this.hq;
+    if (!plan.pieces.length && !(plan.kind === 'question' && plan.answer)) plan = { ...heuristicPlan(item, settings), summary: plan.summary || heuristicPlan(item, settings).summary };
+    const risks = [...new Set(plan.pieces.flatMap(p => p.risks ?? []))].filter(r => RISKY.includes(r));
+    const single = plan.pieces[0];
+    item = this.set(item.id, {
+      plan, kind: plan.kind, risks,
+      teammate: single?.teammate ?? null, model: single?.model ?? null, effort: single ? String(single.effort) : null,
+    });
+
+    if (plan.kind === 'question' && plan.answer) {
+      item = this.set(item.id, { state: 'done', result: plan.answer });
+      this.emit(item, 'item.answered', `Answered #${item.id}: ${item.title}`, 'notable', { result: line(plan.answer, 500) });
+      this.updateParent(item.parent_id);
+      return;
+    }
+    const needsHim = isRisky(risks) || !!item.outside_text || !!plan.needs_owner;
+    if (!needsHim && settings.plan_autostart_seconds <= 0) { this.startPlan(item); return; }
+    this.set(item.id, { state: 'waiting_owner' });
+    const tName = (id: string): string => teammate(settings, id)?.name ?? id;
+    const facts = [
+      plan.summary,
+      ...plan.pieces.map((p, i) => `${plan.pieces.length > 1 ? `${i + 1}. ` : ''}${tName(p.teammate)} (${p.model}, ${p.effort})${p.attempts && p.attempts > 1 ? `, ${p.attempts} attempts` : ''}: ${p.title}${p.done_when ? `. Done when ${p.done_when}` : ''}${p.risks?.length ? ` [${p.risks.join(', ')}]` : ''}`),
+      plan.estimate ? `Estimate: ${plan.estimate}` : '',
+      plan.needs_owner ? `Why it needs you: ${plan.needs_owner}` : '',
+      item.outside_text ? 'Built from text that came from outside the team, so a reviewer will look and you merge it.' : '',
+    ].filter(Boolean).join('\n');
+    this.openCard({
+      item, kind: 'plan', question: `Go ahead with: ${item.title}?`, facts,
+      options: [
+        { key: 'go', label: 'Go', effect: 'the team starts on it' },
+        { key: 'edit', label: 'Change the plan', effect: 'your note goes to the planner' },
+        { key: 'answer', label: 'Just answer', effect: 'treat it as a question' },
+      ],
+      default_key: 'go', risk: cardRisk(risks), timeout_ms: needsHim ? null : settings.plan_autostart_seconds * 1000, group_key: 'plan',
+    });
+  }
+
+  // The plan is a go: one piece stays on the item, several become child items.
+  private startPlan(item: Item): void {
+    const plan = item.plan as PlanX | null;
+    if (!plan || !plan.pieces.length) { this.set(item.id, { state: 'new' }); void this.plan(item.id); return; }
+    if (plan.pieces.length === 1) {
+      const p = plan.pieces[0];
+      item = this.set(item.id, { state: 'queued', teammate: p.teammate, model: p.model, effort: String(p.effort) });
+      this.emit(item, 'item.queued', `#${item.id} is ready for ${teammate(this.hq.settings, p.teammate)?.name ?? p.teammate}`, 'info');
+    } else {
+      this.set(item.id, { state: 'running' });
+      for (const p of plan.pieces) {
+        const child = this.hq.store.createItem({
+          project_id: item.project_id, parent_id: item.id, title: p.title, body: [p.brief, p.done_when ? `Done when: ${p.done_when}` : ''].filter(Boolean).join('\n\n'),
+          kind: plan.kind === 'question' ? 'research' : plan.kind, state: 'queued', source: item.source, outside_text: item.outside_text,
+          plan: { kind: plan.kind, summary: p.title, pieces: [p], owner_review: plan.owner_review } as PlanX, teammate: p.teammate, model: p.model,
+          effort: String(p.effort), risks: (p.risks ?? []).filter(r => RISKY.includes(r)), priority: item.priority,
+        });
+        this.emit(child, 'item.created', `Piece of #${item.id}: ${p.title}`, 'info', { parent_id: item.id });
+      }
+      this.emit(item, 'item.split', `#${item.id} split into ${plan.pieces.length} pieces`, 'info');
+    }
+    this.kick();
+  }
+
+  // A split item finishes when its pieces do.
+  private updateParent(parentId: number | null): void {
+    if (!parentId) return;
+    const parent = this.hq.store.getItem(parentId);
+    if (!parent || (parent.plan?.pieces.length ?? 0) < 2 || FINAL_STATES.includes(parent.state)) return;
+    const kids = this.hq.store.listItems({ parent_id: parentId, limit: 100 });
+    if (!kids.length || kids.some(k => !FINAL_STATES.includes(k.state))) return;
+    const ok = kids.filter(k => k.state === 'done');
+    const result = kids.map(k => `#${k.id} ${k.title}: ${k.state}${k.result ? `. ${line(k.result, 300)}` : ''}`).join('\n');
+    const p = this.set(parentId, { state: ok.length ? 'done' : 'failed', result });
+    this.emit(p, ok.length ? 'item.done' : 'item.failed', ok.length ? `All pieces of #${p.id} finished: ${p.title}` : `None of the pieces of #${p.id} landed: ${p.title}`, 'notable');
+    this.updateParent(p.parent_id);
+  }
+
+  // ================= launching directly =================
+
+  launch(o: LaunchOpts): Item {
+    const project = this.project(o.project_id);
+    const t = teammate(this.hq.settings, o.teammate);
+    if (!t) throw new EngineError(400, `unknown teammate ${o.teammate}`);
+    if (!t.enabled) throw new EngineError(409, `${t.name} is switched off in settings`);
+    const kind: ItemKind = o.kind ?? 'change';
+    const title = line(o.title || o.body.split('\n')[0], 90);
+    const plan: PlanX = {
+      kind, summary: 'Launched directly.', owner_review: !!o.review,
+      pieces: [{ title, teammate: t.id, model: o.model || t.default_model, effort: o.effort || t.default_effort, brief: o.body, done_when: '', risks: [], attempts: Math.max(1, Math.min(4, o.attempts ?? 1)), review: o.review }],
+    };
+    const item = this.hq.store.createItem({
+      project_id: project.id, title, body: o.body, kind, state: 'queued', source: 'owner', plan, teammate: t.id,
+      model: plan.pieces[0].model, effort: String(plan.pieces[0].effort),
+    });
+    this.emit(item, 'item.created', `Launched: ${title} (${t.name}, ${item.model}, ${item.effort})`, 'info', { launched: true }, 'owner');
+    this.kick();
+    return item;
+  }
+
+  // ================= dispatch =================
+
+  private workRunsActive(): Run[] {
+    return this.runner.activeRuns().filter(r => r.role !== 'planner' && r.role !== 'reviewer');
+  }
+
+  private dispatch(): void {
+    if (this.stopping || this.hq.store.getKv('paused') === '1') return;
+    const { settings, store } = this.hq;
+    const queued = store.listItems({ states: ['queued'], limit: 1000 }).sort((a, b) => b.priority - a.priority || a.created_at.localeCompare(b.created_at));
+    const projects = new Map(store.listProjects().map(p => [p.id, p]));
+    for (const item of queued) {
+      if (this.workRunsActive().length + this.starting.size >= settings.max_concurrent_runs) return;
+      if (this.starting.has(item.id) || this.runner.activeFor(item.id).some(r => r.role !== 'reviewer') || this.groups.has(item.id)) continue;
+      if (projects.get(item.project_id)?.paused) continue;
+      const next = this.getNext(item.id);
+      const t = teammate(settings, next?.teammate ?? item.teammate) ?? firstBuilder(settings);
+      if (!t || !t.enabled || t.adapter === 'pull') continue; // pull teammates claim their own work
+      const busy = this.workRunsActive().filter(r => r.teammate === t.id).length + [...this.starting].filter(id => store.getItem(id)?.teammate === t.id).length;
+      if (busy >= t.max_parallel) continue;
+      this.starting.add(item.id);
+      store.updateItem(item.id, { state: 'running', teammate: t.id });
+      void this.startWork(item.id).catch(err => {
+        this.boxProblem(item, 'starting a run', err);
+        this.set(item.id, { state: 'stuck' });
+      }).finally(() => this.starting.delete(item.id));
+    }
+  }
+
+  private async startWork(itemId: number): Promise<void> {
+    const { settings, store } = this.hq;
+    let item = this.item(itemId);
+    const project = this.project(item.project_id);
+    const next = this.getNext(itemId);
+    this.setNext(itemId, null);
+    const t = teammate(settings, next?.teammate ?? item.teammate) ?? firstBuilder(settings);
+    if (!t) throw new Error('no teammate is switched on');
+    const adapter = this.runner.adapterFor(t);
+    if (!adapter) { this.set(itemId, { state: 'queued' }); return; }
+    const model = next?.model ?? (t.id === item.teammate ? item.model : null) ?? t.default_model;
+    const effort = atLeast(next?.effort ?? (t.id === item.teammate ? item.effort : null) ?? t.default_effort, 'low');
+    item = this.set(itemId, { teammate: t.id, model, effort });
+
+    const piece = this.piece(item);
+    const branchWork = this.branchWork(item, project);
+    if (branchWork && !next && item.attempts === 0 && (piece?.attempts ?? 1) > 1) return this.startGroup(item, project, piece!.attempts!);
+
+    // Where the teammate works.
+    let cwd: string | null = null;
+    if (branchWork) {
+      if (!item.worktree || !existsSync(item.worktree)) {
+        const branch = item.branch ?? git.branchFor(item.id, item.title);
+        const wt = this.worktreeBase(item);
+        const out = await git.ensureWorktree(project.repo_path!, wt, project.default_branch, { branch });
+        if (!out.ok) throw new Error(`could not make a worktree: ${out.stderr.trim()}`);
+        item = this.set(itemId, { branch, worktree: wt });
+      }
+      cwd = item.worktree;
+    } else if (git.isRepo(project.repo_path)) {
+      const wt = `${this.worktreeBase(item)}-read`;
+      const out = await git.ensureWorktree(project.repo_path!, wt, project.default_branch, { detach: true });
+      cwd = out.ok ? wt : project.repo_path;
+    } else {
+      cwd = join(settings.data_dir, 'scratch', String(item.id));
+      mkdirSync(cwd, { recursive: true });
+    }
+
+    const last = this.lastWorkRun(itemId);
+    const retryText = loadPrompt('retry', this.opts.promptsDir);
+    const warm = !!next?.warm && !!item.session_ref && last?.teammate === t.id && adapter.supportsResume;
+    const research = !branchWork;
+    const prompt = warm
+      ? continuationPrompt(next!.kind, next!.body, retryText)
+      : contextPack({
+        item, root: this.rootOf(item), project, piece, cwd, branch: item.branch, research,
+        earlier: store.listRuns({ item_id: itemId, limit: 10 }).filter(r => r.role !== 'planner' && r.role !== 'reviewer'),
+        lastFailure: this.kv<string>(`lastfail:${itemId}`),
+        ownerNotes: store.listNotes({ item_id: itemId, kind: 'owner', limit: 20 }).reverse(),
+        reviews: store.listNotes({ item_id: itemId, kind: 'review', limit: 2 }),
+        lessons: store.listNotes({ project_id: project.id, kind: 'lesson', limit: 8 }),
+        teamTools: adapter.id === 'claude',
+        extra: next ? continuationPrompt(next.kind, next.body, retryText) : undefined,
+      });
+    const role = next?.role === 'retry' ? 'retry' : research ? 'researcher' : 'builder';
+    this.set(itemId, { attempts: item.attempts + 1, state: 'running' });
+    const { run, done } = this.runner.start({
+      item, project, teammate: t, role, model, effort, prompt, system: loadPrompt('company', this.opts.promptsDir), cwd,
+      resumeSessionId: warm ? item.session_ref : null, resumeOf: warm ? last?.id ?? null : null, teamTools: true,
+      repoUrl: project.remote && project.repo_path ? git.remoteUrl(project.repo_path, project.remote) : null,
+    });
+    this.starting.delete(itemId);
+    void done.then(({ run: r, result }) => this.onWorkDone(itemId, r, result)).catch(err => this.boxProblem(item, `finishing run ${run.id}`, err));
+  }
+
+  private rootOf(item: Item): Item {
+    let cur = item;
+    for (let i = 0; i < 5 && cur.parent_id; i++) {
+      const p = this.hq.store.getItem(cur.parent_id);
+      if (!p || (p.plan?.pieces.length ?? 0) < 2) break;
+      cur = p;
+    }
+    return cur;
+  }
+
+  // ================= best of N =================
+
+  private async startGroup(item: Item, project: Project, n: number): Promise<void> {
+    const { settings, store } = this.hq;
+    const first = teammate(settings, item.teammate)!;
+    const other = otherVendor(settings, first);
+    const group: Group = { itemId: item.id, members: [], decided: false };
+    this.groups.set(item.id, group);
+    const baseBranch = git.branchFor(item.id, item.title);
+    for (let k = 0; k < n; k++) {
+      const t = k % 2 === 1 && other ? other : first;
+      const model = t.id === first.id ? item.model ?? t.default_model : t.models[0] ?? t.default_model;
+      const effort = t.id === first.id ? item.effort ?? t.default_effort : atLeast(item.effort, 'high');
+      const wt = `${this.worktreeBase(item)}-a${k + 1}`;
+      const branch = `${baseBranch}-a${k + 1}`;
+      const out = await git.ensureWorktree(project.repo_path!, wt, project.default_branch, { branch });
+      if (!out.ok) { this.boxProblem(item, `making attempt ${k + 1}'s worktree`, out.stderr); continue; }
+      const adapter = this.runner.adapterFor(t);
+      if (!adapter) continue;
+      const prompt = contextPack({
+        item, root: this.rootOf(item), project, piece: this.piece(item), cwd: wt, branch, research: false, earlier: [], lastFailure: null,
+        ownerNotes: store.listNotes({ item_id: item.id, kind: 'owner', limit: 20 }).reverse(), reviews: [],
+        lessons: store.listNotes({ project_id: project.id, kind: 'lesson', limit: 8 }), teamTools: adapter.id === 'claude',
+        extra: `You're one of ${n} parallel attempts at this; the checks pick the winner, and a smaller clean change wins ties.`,
+      });
+      const { run, done } = this.runner.start({
+        item, project, teammate: t, role: 'builder', model, effort, prompt, system: loadPrompt('company', this.opts.promptsDir), cwd: wt, teamTools: true,
+        repoUrl: project.remote ? git.remoteUrl(project.repo_path!, project.remote) : null,
+      });
+      const m: Member = { runId: run.id, teammate: t.id, model, effort, worktree: wt, branch, state: 'running', size: Number.MAX_SAFE_INTEGER };
+      group.members.push(m);
+      store.updateItem(item.id, { attempts: store.getItem(item.id)!.attempts + 1 });
+      void done.then(({ run: r, result }) => this.onMemberDone(group, m, r, result)).catch(err => this.boxProblem(item, 'an attempt', err));
+    }
+    this.starting.delete(item.id);
+    if (!group.members.length) { this.groups.delete(item.id); throw new Error('no attempt could start'); }
+    this.emit(item, 'item.attempts', `#${item.id}: ${group.members.length} parallel attempts started`, 'info');
+  }
+
+  private async onMemberDone(group: Group, m: Member, run: Run, result: RunResult): Promise<void> {
+    if (this.stopping) return;
+    m.run = run;
+    const item = this.item(group.itemId);
+    this.sideEffects(item, run, result.handoff);
+    const project = this.project(item.project_id);
+    // Another attempt already won (or the item was cancelled): clean this one up.
+    const lost = async (): Promise<boolean> => {
+      if (this.cancelReasons.get(run.id) !== 'lost' && !group.decided && this.item(group.itemId).state !== 'cancelled') return false;
+      this.cancelReasons.delete(run.id);
+      m.state = 'lost';
+      await git.removeWorktree(project.repo_path!, m.worktree);
+      if (this.item(group.itemId).branch !== m.branch) await git.git(project.repo_path!, ['branch', '-D', m.branch]);
+      return true;
+    };
+    if (await lost()) return;
+    if (result.status !== 'succeeded') { m.state = 'failed'; m.why = result.error ?? result.status; return this.decideGroup(group); }
+    if (result.remote_branch && project.remote) await git.adoptRemoteBranch(m.worktree, project.remote, result.remote_branch);
+    await git.commitLeftovers(m.worktree, `#${item.id}: ${line(result.handoff?.did ?? item.title, 70)}`);
+    const ahead = await git.commitsAhead(project.repo_path!, project.default_branch, m.branch);
+    if (await lost()) return;
+    if (!ahead) { m.state = 'failed'; m.why = 'no commits'; return this.decideGroup(group); }
+    m.state = 'checking';
+    m.checks = await runChecks(project.checks, m.worktree, CHECK_TIMEOUT_MS);
+    if (await lost()) return;
+    m.size = git.diffSize(project.repo_path!, `${project.default_branch}...${m.branch}`);
+    m.state = m.checks.passed ? 'passed' : 'failed';
+    if (!m.checks.passed) m.why = failureOutput(m.checks);
+    this.note(item, null, 'check', `Attempt by ${m.teammate} (${m.model}): ${describeChecks(m.checks)}`, 'box', run.id);
+    return this.decideGroup(group);
+  }
+
+  private async decideGroup(group: Group): Promise<void> {
+    if (group.decided) return;
+    const passed = group.members.filter(m => m.state === 'passed');
+    const checking = group.members.some(m => m.state === 'checking');
+    const running = group.members.filter(m => m.state === 'running');
+    const item = this.item(group.itemId);
+    const project = this.project(item.project_id);
+    if (passed.length && !checking) {
+      group.decided = true;
+      const win = passed.sort((a, b) => a.size - b.size)[0];
+      for (const m of running) if (this.runner.isActive(m.runId)) { this.cancelReasons.set(m.runId, 'lost'); this.runner.cancel(m.runId); }
+      // Finished losers are removed here; ones still running or finishing clean themselves up.
+      for (const m of group.members) if (m !== win && m.state !== 'running') {
+        await git.removeWorktree(project.repo_path!, m.worktree);
+        await git.git(project.repo_path!, ['branch', '-D', m.branch]);
+      }
+      this.groups.delete(group.itemId);
+      const won = this.set(item.id, { teammate: win.teammate, model: win.model, effort: win.effort, branch: win.branch, worktree: win.worktree, session_ref: win.run?.session_id ?? null, state: 'checking' });
+      this.emit(won, 'item.attempt_won', `#${item.id}: ${teammate(this.hq.settings, win.teammate)?.name ?? win.teammate} (${win.model}) won of ${group.members.length} attempts`, 'info');
+      this.kick();
+      return this.afterChecks(won.id, win.run!, win.checks!);
+    }
+    if (!passed.length && !checking && !running.length) {
+      group.decided = true;
+      this.groups.delete(group.itemId);
+      // Keep the first attempt as the item's branch; the next try works from there.
+      const keep = group.members.find(m => m.run?.session_id) ?? group.members[0];
+      for (const m of group.members) if (m !== keep) {
+        await git.removeWorktree(project.repo_path!, m.worktree);
+        await git.git(project.repo_path!, ['branch', '-D', m.branch]);
+      }
+      const it = this.set(item.id, { teammate: keep.teammate, model: keep.model, effort: keep.effort, branch: keep.branch, worktree: keep.worktree, session_ref: keep.run?.session_id ?? null });
+      return this.attemptFailed(it.id, keep.run!, `none of the ${group.members.length} attempts passed`, keep.why ?? '', 'checks');
+    }
+  }
+
+  // ================= a run finished =================
+
+  // Follow-ups and lessons are kept whatever happened to the run.
+  private sideEffects(item: Item, run: Run, h: Handoff | null): void {
+    if (!h) return;
+    if (h.lesson) this.note(item, null, 'lesson', h.lesson, run.teammate, run.id);
+    this.note(item, null, 'handoff', `did: ${h.did}\nnot done: ${h.not_done}\nunsure: ${h.unsure}\nnext: ${h.next}`, run.teammate, run.id);
+    for (const f of h.follow_ups ?? []) {
+      if (!f || typeof f.title !== 'string') continue;
+      const project = f.project && this.hq.store.getProject(f.project) ? f.project : item.project_id;
+      try {
+        this.createAndPlan(line(f.title, 90), `${f.title}\n\n${f.body ?? ''}\n\n(Follow-up from #${item.id}: ${item.title})`, {
+          project_id: project, source: 'teammate', actor: run.teammate, outside_text: !!item.outside_text,
+        });
+      } catch (err) { log('warn', 'could not file a follow-up', err); }
+    }
+  }
+
+  private async onWorkDone(itemId: number, run: Run, result: RunResult): Promise<void> {
+    if (this.stopping) return;
+    const reason = this.cancelReasons.get(run.id);
+    this.cancelReasons.delete(run.id);
+    this.quietAlarmed.delete(run.id);
+    let item = this.item(itemId);
+    this.sideEffects(item, run, result.handoff);
+    if (reason === 'owner') return; // the owner stopped or cancelled it; the state is already set
+    if (reason === 'stall') return this.afterStall(item, run);
+    if (item.state !== 'running') return;
+
+    // A question he hasn't answered yet: wait for him, then continue the same session.
+    const asked = this.hq.store.listDecisions({ status: 'open', item_id: itemId }).find(d => d.kind === 'question');
+    if (asked) {
+      item = this.set(itemId, { state: 'waiting_owner' });
+      this.emit(item, 'item.waiting', `#${itemId} waits for your answer: ${asked.question}`, 'info', { decision_id: asked.id });
+      return;
+    }
+    // He wrote something while it was running: that goes next, in the same session.
+    if (this.getNext(itemId) && result.status !== 'unverified') {
+      this.set(itemId, { state: 'queued' });
+      this.kick();
+      return;
+    }
+    this.hq.store.setKv(`stalls:${itemId}`, '0');
+    if (result.status === 'unverified') return this.unverified(item, run, result);
+    if (result.status !== 'succeeded') {
+      return this.attemptFailed(itemId, run, result.error ?? result.status, `Your last run ended without finishing: ${result.error ?? result.status}`, 'retry');
+    }
+    return this.afterSuccess(item, run, result);
+  }
+
+  private unverified(item: Item, run: Run, result: RunResult): void {
+    item = this.set(item.id, { state: 'unverified' });
+    this.withdrawCards(item.id, ['unverified']);
+    this.openCard({
+      item, kind: 'unverified', question: `Steps were refused on #${item.id}, so I can't call it done`,
+      facts: [`Refused: ${result.denials.join('; ')}`, result.handoff?.did ? `The teammate says: ${line(result.handoff.did, 400)}` : ''].filter(Boolean).join('\n'),
+      options: [
+        { key: 'retry', label: 'Retry with permissions fixed', effect: 'the same session tries those steps again' },
+        { key: 'look', label: "I'll look myself", effect: 'leaves it as it is; open the session from the item' },
+        { key: 'drop', label: 'Drop it', effect: 'cancels the item' },
+      ],
+      default_key: null, risk: 'reversible', data: { denials: result.denials },
+    });
+    this.emit(item, 'item.unverified', `#${item.id} can't be called done: ${result.denials.length} step(s) were refused`, 'notable', { denials: result.denials }, run.teammate, run.id);
+  }
+
+  private async afterSuccess(item: Item, run: Run, result: RunResult): Promise<void> {
+    const project = this.project(item.project_id);
+    const h = result.handoff;
+    if (!item.branch || !item.worktree || !this.branchWork(item, project)) {
+      // Questions and research: the answer is the result.
+      const text = stripBlocks(result.result_text ?? '');
+      const answer = [h?.did, text && text !== h?.did ? text : ''].filter(Boolean).join('\n\n') || 'Finished, with nothing to report.';
+      item = this.set(item.id, { state: 'done', result: answer });
+      this.emit(item, 'item.answered', `Answered #${item.id}: ${item.title}`, 'notable', { result: line(answer, 500) }, run.teammate, run.id);
+      if (git.isRepo(project.repo_path)) void git.removeWorktree(project.repo_path, `${this.worktreeBase(item)}-read`);
+      this.updateParent(item.parent_id);
+      return;
+    }
+    if (result.remote_branch && project.remote) {
+      const got = await git.adoptRemoteBranch(item.worktree, project.remote, result.remote_branch);
+      if (!got.ok) this.note(item, null, 'context', `Couldn't fetch the cloud teammate's branch ${result.remote_branch}: ${got.stderr.trim()}`);
+    }
+    await git.commitLeftovers(item.worktree, `#${item.id}: ${line(h?.did ?? item.title, 70)}`);
+    const ahead = await git.commitsAhead(project.repo_path!, project.default_branch, item.branch);
+    if (!ahead) {
+      if (h && NO_CHANGE.test(`${h.did} ${h.next}`)) {
+        const { worktree, branch } = item;
+        item = this.set(item.id, { state: 'done', result: h.did });
+        this.emit(item, 'item.answered', `#${item.id} needed no change: ${line(h.did, 160)}`, 'notable', {}, run.teammate, run.id);
+        await git.removeWorktree(project.repo_path!, worktree);
+        await git.git(project.repo_path!, ['branch', '-D', branch]);
+        this.set(item.id, { worktree: null });
+        this.updateParent(item.parent_id);
+        return;
+      }
+      return this.attemptFailed(item.id, run, 'finished without committing any change',
+        'Your run ended but the branch has no new commits. If a change is needed, make it and commit it; if none is, say so plainly in the handoff.', 'retry');
+    }
+    return this.checkStage(item.id, run);
+  }
+
+  // Checks run; a reviewer runs alongside when someone wants one.
+  private async checkStage(itemId: number, run: Run): Promise<void> {
+    let item = this.set(itemId, { state: 'checking' });
+    const project = this.project(item.project_id);
+    this.emit(item, 'item.checking', `Checking #${item.id}${project.checks.length ? `: ${project.checks.join(' && ')}` : ''}`, 'info');
+    const review = this.reviewWanted(item, run) ? this.review(item, run) : Promise.resolve(null);
+    const checks = await runChecks(project.checks, item.worktree!, CHECK_TIMEOUT_MS);
+    item = this.item(itemId);
+    if (item.state !== 'checking') return;
+    this.note(item, null, 'check', describeChecks(checks), 'box', run.id);
+    if (!checks.passed) {
+      for (const r of this.runner.activeFor(itemId)) if (r.role === 'reviewer') { this.cancelReasons.set(r.id, 'checks'); this.runner.cancel(r.id); }
+      return this.attemptFailed(itemId, run, `checks failed: ${checks.results.find(r => !r.ok)?.cmd}`, failureOutput(checks), 'checks');
+    }
+    this.emit(item, 'checks.passed', `Checks passed on #${item.id}${checks.note ? ` (${checks.note})` : ''}`, 'info');
+    return this.afterChecks(itemId, run, checks, review);
+  }
+
+  private async afterChecks(itemId: number, run: Run, checks: ChecksOutcome, review?: Promise<Verdict | null>): Promise<void> {
+    let item = this.item(itemId);
+    const verdict = await (review ?? (this.reviewWanted(item, run) ? this.review(item, run) : Promise.resolve(null)));
+    item = this.item(itemId);
+    if (item.state !== 'checking') return;
+    this.hq.store.setKv(`lastfail:${itemId}`, '');
+    return this.mergeStage(item, run, checks, verdict);
+  }
+
+  private reviewWanted(item: Item, run: Run): boolean {
+    return !!run.handoff?.review_wanted || !!item.outside_text || item.risks.includes('money') || !!(item.plan as PlanX | null)?.owner_review;
+  }
+
+  private async review(item: Item, run: Run): Promise<Verdict | null> {
+    const { settings } = this.hq;
+    const cfg = settings.reviewer;
+    const t = teammate(settings, cfg.teammate);
+    if (!t || !startable(t)) {
+      this.note(item, null, 'review', `No reviewer is available (${cfg.teammate} is off), so this went without one.`);
+      return null;
+    }
+    const money = item.risks.includes('money');
+    const project = this.project(item.project_id);
+    const range = `${project.default_branch}...${item.branch}`;
+    const stat = git.diffstat(project.repo_path!, range);
+    try {
+      const { done } = this.runner.start({
+        item, project, teammate: t, role: 'reviewer', model: money ? cfg.money_model : cfg.model, effort: money ? cfg.money_effort : cfg.effort,
+        prompt: reviewerPrompt({ item, project, run, diffstat: stat?.summary ?? '', patch: git.patch(project.repo_path!, range), checks: '', money }),
+        system: loadPrompt('reviewer', this.opts.promptsDir), cwd: item.worktree, teamTools: false,
+      });
+      const { run: r, result } = await done;
+      if (this.cancelReasons.get(r.id)) { this.cancelReasons.delete(r.id); return null; }
+      const v = parseVerdict(result.result_text);
+      const fresh = this.item(item.id);
+      if (!v) { this.note(fresh, null, 'review', `The reviewer didn't leave a verdict (${result.status}${result.error ? `: ${line(result.error, 200)}` : ''}).`, t.id, r.id); return null; }
+      this.note(fresh, null, 'review', describeVerdict(v), t.id, r.id);
+      this.emit(fresh, 'review.done', `${v.verdict === 'looks_good' ? 'Reviewer: looks good' : 'Reviewer has concerns'} on #${item.id}: ${line(v.summary, 140)}`, v.verdict === 'concerns' ? 'notable' : 'info', { verdict: v.verdict }, t.id, r.id);
+      return v;
+    } catch (err) {
+      this.note(item, null, 'review', `The reviewer couldn't run: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  // Merge by itself when the project allows it and nothing about it is his call; otherwise a card.
+  private mergeStage(item: Item, run: Run, checks: ChecksOutcome, verdict: Verdict | null): void {
+    const { settings } = this.hq;
+    const project = this.project(item.project_id);
+    item = this.set(item.id, { state: 'review' });
+    const concerns = verdict?.verdict === 'concerns';
+    if (project.merge === 'auto' && !item.outside_text && !isRisky(item.risks) && !concerns) {
+      void this.doMerge(item.id, 'box');
+      return;
+    }
+    const stat = git.diffstat(project.repo_path!, `${project.default_branch}...${item.branch}`);
+    const h = run.handoff;
+    const facts = [
+      h?.did ? `What changed: ${line(h.did, 500)}` : '',
+      stat ? `Diff: ${stat.summary}` : '',
+      `Checks: ${checks.results.length ? `${checks.results.length} passed` : checks.note ?? 'none'}`,
+      verdict ? describeVerdict(verdict) : this.reviewWanted(item, run) ? 'Reviewer: no verdict' : 'No review (the teammate judged it not needed)',
+      h?.unsure && !/^nothing\.?$/i.test(h.unsure.trim()) ? `Unsure about: ${line(h.unsure, 300)}` : '',
+      item.outside_text ? 'Built from text that came from outside the team, so you merge it.' : '',
+    ].filter(Boolean).join('\n');
+    const timeoutMin = settings.merge_card_timeout_minutes;
+    this.openCard({
+      item, kind: 'merge', question: `Merge #${item.id}: ${item.title}?`, facts,
+      options: [
+        { key: 'merge', label: 'Merge', effect: `merges into ${project.default_branch}${project.remote ? ' and pushes' : ''}` },
+        { key: 'changes', label: 'Ask for changes', effect: 'your note goes to the same session' },
+        { key: 'look', label: "I'll look first", effect: 'leaves it waiting' },
+      ],
+      default_key: 'merge', risk: cardRisk(item.risks),
+      timeout_ms: timeoutMin > 0 && !item.outside_text && !concerns ? timeoutMin * 60_000 : null, group_key: 'merge',
+    });
+    this.emit(item, 'item.ready', `#${item.id} is ready to merge: ${item.title}`, 'info', {}, run.teammate, run.id);
+  }
+
+  private async doMerge(itemId: number, via: string): Promise<void> {
+    let item = this.item(itemId);
+    const project = this.project(item.project_id);
+    if (!item.branch || !project.repo_path) throw new EngineError(409, `#${itemId} has no branch to merge`);
+    const out = await git.merge(project.repo_path, item.branch, project.default_branch, `Merge #${item.id}: ${item.title} (hq)`);
+    if (!out.ok) {
+      if (out.conflict) {
+        this.emit(item, 'item.merge_conflict', `#${item.id} doesn't merge cleanly: ${out.error}`, 'notable');
+        const run = this.lastWorkRun(itemId) ?? undefined;
+        if (run) return this.attemptFailed(itemId, run, out.error, out.error, 'conflict');
+      }
+      this.boxProblem(item, 'merging', out.error);
+      return;
+    }
+    this.withdrawCards(itemId, ['merge']);
+    const h = this.lastWorkRun(itemId, true)?.handoff;
+    item = this.set(itemId, { state: 'done', merge_sha: out.sha, result: h?.did ?? item.result ?? 'Merged.' });
+    this.emit(item, 'item.merged', `Merged #${item.id}: ${item.title}`, 'notable', { sha: out.sha, via });
+    if (project.remote) {
+      const p = await git.push(project.repo_path, project.remote, project.default_branch);
+      if (!p.ok) this.emit(item, 'push.failed', `Merged #${item.id} locally, but pushing to ${project.remote} failed: ${line(p.stderr, 200)}`, 'notable');
+    }
+    if (item.worktree) { await git.removeWorktree(project.repo_path, item.worktree); this.set(itemId, { worktree: null }); }
+    this.updateParent(item.parent_id);
+    if (this.isTheBox(project)) {
+      this.openCard({
+        item, kind: 'restart', question: 'Restart the box to run the change just merged?',
+        facts: `#${item.id} changed the box's own code. Running work picks up again after the restart.`,
+        options: [{ key: 'restart', label: 'Restart now' }, { key: 'later', label: 'Later' }], default_key: 'restart', risk: 'reversible',
+      });
+    }
+  }
+
+  // One more try, smarter each time: same session first, then the other vendor, then give up honestly.
+  private attemptFailed(itemId: number, run: Run, why: string, output: string, kind: NextKind): void {
+    const { settings } = this.hq;
+    let item = this.item(itemId);
+    item = this.set(itemId, { failures: item.failures + 1 });
+    if (output) this.setKv(`lastfail:${itemId}`, tail(output, 12_000));
+    this.emit(item, 'item.attempt_failed', `#${item.id} try ${item.failures} didn't land: ${line(why, 160)}`, 'info', { failures: item.failures }, run.teammate, run.id);
+    if (item.failures >= settings.retry.give_up_after) {
+      item = this.set(itemId, { state: 'failed', result: `Gave up after ${item.failures} tries. Last problem: ${line(why, 400)}` });
+      this.emit(item, 'item.failed', `Gave up on #${item.id} after ${item.failures} tries: ${line(why, 160)}`, 'notable', { why });
+      this.updateParent(item.parent_id);
+      return;
+    }
+    const t = teammate(settings, item.teammate);
+    const canResume = !!t && !!this.runner.adapterFor(t)?.supportsResume && !!run.session_id;
+    let next: Next;
+    if (item.failures < settings.retry.switch_vendor_after) {
+      next = { kind, body: output, role: 'retry', warm: settings.retry.same_session_first && canResume };
+    } else {
+      const switched = this.hq.store.getKv(`switched:${itemId}`) === '1';
+      const ov = switched ? undefined : otherVendor(settings, t);
+      if (ov) {
+        this.hq.store.setKv(`switched:${itemId}`, '1');
+        next = { kind, body: output, role: 'retry', warm: false, teammate: ov.id, model: ov.models[0] ?? ov.default_model, effort: atLeast(item.effort, 'high') };
+        this.emit(item, 'item.switched', `#${item.id} goes to ${ov.name} (${next.model}) for a fresh angle after ${item.failures} tries`, 'info');
+      } else {
+        next = { kind, body: output, role: 'retry', warm: canResume, effort: strongerEffort(item.effort) };
+      }
+    }
+    this.setNext(itemId, next);
+    this.set(itemId, { state: 'queued' });
+    this.kick();
+  }
+
+  // ================= heartbeat =================
+
+  private heartbeat(): void {
+    const stallMs = this.hq.settings.stall_minutes * 60_000;
+    for (const r of this.runner.activeRuns()) {
+      const last = this.runner.lastOutput(r.id) ?? Date.parse(r.last_output_at);
+      if (Date.now() - last < stallMs || this.quietAlarmed.has(r.id)) continue;
+      this.quietAlarmed.add(r.id);
+      const item = this.hq.store.getItem(r.item_id);
+      const name = teammate(this.hq.settings, r.teammate)?.name ?? r.teammate;
+      this.emit(item, 'teammate.quiet', `${name} has been quiet for ${Math.round((Date.now() - last) / 60_000)} min on #${r.item_id}; stopping it and trying again`, 'alarm', { minutes: Math.round((Date.now() - last) / 60_000) }, 'box', r.id);
+      if (r.role === 'builder' || r.role === 'retry' || r.role === 'researcher') {
+        if (item && !this.groups.has(item.id)) {
+          const n = Number(this.hq.store.getKv(`stalls:${item.id}`) ?? 0) + 1;
+          this.hq.store.setKv(`stalls:${item.id}`, String(n));
+          this.set(item.id, { state: 'stuck' });
+          this.cancelReasons.set(r.id, 'stall');
+        }
+      }
+      this.runner.cancel(r.id);
+    }
+  }
+
+  private afterStall(item: Item, run: Run): void {
+    const { settings } = this.hq;
+    if (item.state !== 'stuck') return;
+    const n = Number(this.hq.store.getKv(`stalls:${item.id}`) ?? 1);
+    const t = teammate(settings, item.teammate);
+    const mins = settings.stall_minutes;
+    if (n <= 1) {
+      this.setNext(item.id, { kind: 'stall', body: `It had no output for ${mins} minutes.`, role: 'retry', warm: !!run.session_id });
+    } else if (n === 2) {
+      const ov = otherVendor(settings, t);
+      this.setNext(item.id, ov
+        ? { kind: 'stall', body: `The last teammate went quiet twice.`, role: 'retry', warm: false, teammate: ov.id, model: ov.models[0] ?? ov.default_model, effort: atLeast(item.effort, 'high') }
+        : { kind: 'stall', body: `It went quiet twice.`, role: 'retry', warm: false });
+    } else {
+      this.emit(item, 'item.stuck', `#${item.id} keeps going quiet; it waits for you`, 'notable');
+      return;
+    }
+    this.set(item.id, { state: 'queued' });
+    this.kick();
+  }
+
+  // Work for Duet or Muse that nobody picked up for a day.
+  private waitingLong(): void {
+    for (const i of this.hq.store.listItems({ states: ['queued'], limit: 1000 })) {
+      const t = teammate(this.hq.settings, i.teammate);
+      if (t?.adapter !== 'pull' || Date.now() - Date.parse(i.updated_at) < WAITING_LONG_MS) continue;
+      if (this.hq.store.getKv(`waitlong:${i.id}`)) continue;
+      this.hq.store.setKv(`waitlong:${i.id}`, '1');
+      this.emit(i, 'item.waiting_long', `#${i.id} has waited over a day for ${t.name} to pick it up: ${i.title}`, 'notable');
+    }
+  }
+
+  // ================= his answers =================
+
+  answer(decision_id: number, key: string, note: string | null, via: 'desk' | 'grokbot' | 'api' | 'timer'): Decision {
+    const { store } = this.hq;
+    const d = store.getDecision(decision_id);
+    if (!d) throw new EngineError(404, `decision ${decision_id} not found`);
+    if (d.status !== 'open') throw new EngineError(409, `that card was already ${d.status}`);
+    const opt = d.options.find(o => o.key === key);
+    if (!opt) throw new EngineError(400, `"${key}" isn't one of the choices`);
+    if (via === 'timer' && d.risk !== 'reversible') throw new EngineError(409, 'only reversible cards act by themselves');
+    const clean = note?.trim() ? note.trim() : null;
+    const updated = store.updateDecision(d.id, { status: 'answered', answer: key, answer_note: clean, answered_via: via, answered_at: new Date().toISOString() });
+    const t = this.cardTimers.get(d.id);
+    if (t) { clearTimeout(t); this.cardTimers.delete(d.id); }
+    this.hq.bus.emit({
+      type: 'decision.answered', importance: 'info', actor: via === 'timer' ? 'box' : 'owner', project_id: d.project_id, item_id: d.item_id,
+      summary: via === 'timer' ? `Went ahead with "${opt.label}" (no answer in time): ${d.question}` : `You chose "${opt.label}": ${d.question}`,
+      data: { decision_id: d.id, key, via },
+    });
+    try { this.applyAnswer(updated, key, clean); } catch (err) { this.boxProblem(d.item_id ? store.getItem(d.item_id) : null, 'acting on your answer', err); }
+    return updated;
+  }
+
+  private applyAnswer(d: Decision, key: string, note: string | null): void {
+    const item = d.item_id ? this.hq.store.getItem(d.item_id) : null;
+    if (note && item && d.kind !== 'question') this.note(item, null, 'owner', note, 'owner');
+    switch (d.kind) {
+      case 'plan': {
+        if (!item || item.state !== 'waiting_owner') return;
+        if (key === 'go') return this.startPlan(item);
+        if (key === 'edit') { this.set(item.id, { state: 'new' }); void this.plan(item.id); return; }
+        if (key === 'answer') {
+          const plan = item.plan;
+          if (plan?.answer) { this.applyPlan({ ...item, kind: 'question' }, { ...plan, kind: 'question', pieces: [] }); return; }
+          const q = heuristicPlan({ ...item, body: item.body.trim().endsWith('?') ? item.body : `${item.body}?` }, this.hq.settings);
+          const it = this.set(item.id, { kind: 'question', plan: q, risks: [] });
+          return this.startPlan(it);
+        }
+        return;
+      }
+      case 'merge': {
+        if (!item || item.state !== 'review') return;
+        if (key === 'merge') { void this.doMerge(item.id, d.answered_via ?? 'desk').catch(err => this.boxProblem(item, 'merging', err)); return; }
+        if (key === 'changes') return this.continueWith(item, 'owner', note ?? 'Have another critical look at this before it merges.');
+        return; // look: stays waiting for him
+      }
+      case 'unverified': {
+        if (!item) return;
+        if (key === 'retry') return this.continueWith(item, 'denied', (this.kv<{ denials: string[] }>(`card:${d.id}`)?.denials ?? []).join('; '));
+        if (key === 'drop') { this.itemAction(item.id, 'cancel', null); return; }
+        return;
+      }
+      case 'restart':
+        if (key === 'restart') requestRestart('the owner restarted the box after a merge');
+        return;
+      case 'question': {
+        const opt = d.options.find(o => o.key === key);
+        const text = `Q: ${d.question}\nA: ${opt?.label ?? key}${note ? `\n${note}` : ''}`;
+        this.note(item, d.project_id, 'owner', text, 'owner');
+        if (!item) return;
+        const t = teammate(this.hq.settings, d.asked_by);
+        if (!t || t.adapter === 'pull' || !startable(t)) return; // pull teammates read the note when they next look
+        if (this.runner.activeFor(item.id).some(r => r.role !== 'reviewer' && r.role !== 'planner')) {
+          this.setNext(item.id, { kind: 'answer', body: `${opt?.label ?? key}${note ? `\n\n${note}` : ''}`, role: 'builder', warm: true, teammate: t.id });
+          return;
+        }
+        return this.continueWith(item, 'answer', `${d.question}\n\nHis answer: ${opt?.label ?? key}${note ? `\n\n${note}` : ''}`, t.id);
+      }
+      case 'other': {
+        const data = this.kv<{ type: string; project_id: string; before: string; after: string }>(`card:${d.id}`);
+        if (data?.type === 'revert_push' && key === 'revert') {
+          const p = this.hq.store.getProject(data.project_id);
+          if (!p?.repo_path || !p.remote) return;
+          void git.revertPushed(p.repo_path, p.remote, p.default_branch, data.before, data.after).then(r => {
+            this.hq.bus.emit({ type: r.ok ? 'push.reverted' : 'box.problem', importance: r.ok ? 'notable' : 'alarm', project_id: p.id,
+              summary: r.ok ? `Reverted the outside push to ${p.default_branch} on ${p.name}` : `Couldn't revert the outside push on ${p.name}: ${r.error}` });
+          });
+        }
+        return;
+      }
+      default: return;
+    }
+  }
+
+  // Sends something into the item's session as the next message (warm when possible).
+  private continueWith(item: Item, kind: NextKind, body: string, teammateId?: string): void {
+    const running = this.runner.activeFor(item.id).some(r => r.role !== 'reviewer' && r.role !== 'planner');
+    this.setNext(item.id, { kind, body, role: 'builder', warm: true, ...(teammateId ? { teammate: teammateId } : {}) });
+    this.withdrawCards(item.id, ['merge', 'unverified']);
+    if (running) return; // goes in after the current run ends
+    if (!item.teammate && !teammateId) { // never had a teammate (answered by the planner): plan again with his words
+      this.setNext(item.id, null);
+      this.note(item, null, 'owner', body, 'owner');
+      this.set(item.id, { state: 'new' });
+      void this.plan(item.id);
+      return;
+    }
+    this.set(item.id, { state: 'queued' });
+    this.emit(item, 'item.requeued', `#${item.id} goes back to ${teammate(this.hq.settings, teammateId ?? item.teammate)?.name ?? 'the team'}`, 'info');
+    this.kick();
+  }
+
+  // ================= item actions =================
+
+  itemAction(item_id: number, action: ItemAction, note?: string | null): Item {
+    const item = this.item(item_id);
+    const text = note?.trim() || null;
+    const stopRuns = (): void => {
+      for (const r of this.runner.activeFor(item.id)) { this.cancelReasons.set(r.id, 'owner'); this.runner.cancel(r.id); }
+      const g = this.groups.get(item.id);
+      if (g) { g.decided = true; this.groups.delete(item.id); }
+    };
+    switch (action) {
+      case 'merge':
+        if (item.state !== 'review' && item.state !== 'unverified') throw new EngineError(409, `#${item.id} isn't ready to merge (it's ${item.state})`);
+        void this.doMerge(item.id, 'desk').catch(err => this.boxProblem(item, 'merging', err));
+        return this.item(item.id);
+      case 'changes':
+        if (text) this.note(item, null, 'owner', text, 'owner');
+        this.continueWith(item, 'owner', text ?? 'Have another critical look at this.');
+        return this.item(item.id);
+      case 'reply':
+        if (!text) throw new EngineError(400, 'write something to send');
+        this.note(item, null, 'owner', text, 'owner');
+        this.continueWith(item, 'owner', text);
+        return this.item(item.id);
+      case 'undo': {
+        if (!item.merge_sha) throw new EngineError(409, `#${item.id} was never merged`);
+        const project = this.project(item.project_id);
+        void git.revertMerge(project.repo_path!, item.merge_sha, project.default_branch).then(async r => {
+          if (!r.ok) { this.boxProblem(item, 'undoing the merge', r.error); return; }
+          const it = this.set(item.id, { state: 'undone' });
+          if (text) this.note(it, null, 'owner', `Undone: ${text}`, 'owner');
+          this.emit(it, 'item.undone', `Undid #${item.id}: ${item.title}`, 'notable', { revert_sha: r.sha, merge_sha: item.merge_sha });
+          if (project.remote) {
+            const p = await git.push(project.repo_path!, project.remote, project.default_branch);
+            if (!p.ok) this.emit(it, 'push.failed', `Undid #${item.id} locally, but pushing failed: ${line(p.stderr, 200)}`, 'notable');
+          }
+        }).catch(err => this.boxProblem(item, 'undoing the merge', err));
+        return item;
+      }
+      case 'retry': {
+        stopRuns();
+        if (text) this.note(item, null, 'owner', text, 'owner');
+        this.set(item.id, { failures: 0 });
+        this.hq.store.setKv(`switched:${item.id}`, '');
+        this.hq.store.setKv(`stalls:${item.id}`, '0');
+        if (!item.plan) { this.set(item.id, { state: 'new' }); void this.plan(item.id); return this.item(item.id); }
+        if (item.teammate) this.setNext(item.id, { kind: 'retry', body: text ? `He asked for another try (his words): ${text}` : 'He asked for another try.', role: 'builder', warm: true });
+        this.withdrawCards(item.id);
+        this.set(item.id, { state: 'queued' });
+        this.emit(item, 'item.requeued', `Trying #${item.id} again`, 'info', {}, 'owner');
+        this.kick();
+        return this.item(item.id);
+      }
+      case 'cancel': {
+        stopRuns();
+        this.withdrawCards(item.id);
+        this.setNext(item.id, null);
+        const it = this.set(item.id, { state: 'cancelled' });
+        this.emit(it, 'item.cancelled', `Cancelled #${item.id}: ${item.title}`, 'info', {}, 'owner');
+        const project = this.hq.store.getProject(item.project_id);
+        if (project?.repo_path && item.worktree && git.isRepo(project.repo_path)) void git.removeWorktree(project.repo_path, item.worktree).then(() => this.set(item.id, { worktree: null }));
+        for (const k of this.hq.store.listItems({ parent_id: item.id, limit: 100 })) if (!FINAL_STATES.includes(k.state)) this.itemAction(k.id, 'cancel', null);
+        this.updateParent(item.parent_id);
+        return it;
+      }
+      case 'stop': {
+        stopRuns();
+        const it = this.set(item.id, { state: 'stuck' });
+        this.emit(it, 'item.stopped', `Stopped #${item.id}; it waits for you`, 'info', {}, 'owner');
+        return it;
+      }
+      case 'raise': case 'lower': {
+        const it = this.set(item.id, { priority: item.priority + (action === 'raise' ? 1 : -1) });
+        this.kick();
+        return it;
+      }
+      default: throw new EngineError(400, `unknown action ${String(action)}`);
+    }
+  }
+
+  // ================= the box =================
+
+  control(action: ControlAction, via: string): { paused: boolean; quiet: boolean } {
+    const { store } = this.hq;
+    const say = (type: string, summary: string, importance: Importance = 'notable'): void => { this.hq.bus.emit({ type, summary, importance, actor: via }); };
+    switch (action) {
+      case 'pause': store.setKv('paused', '1'); say('box.paused', 'Paused: nothing new starts until you resume'); break;
+      case 'resume': store.setKv('paused', '0'); say('box.resumed', 'Resumed'); this.tick(); break;
+      case 'quiet': store.setKv('quiet', '1'); say('box.quiet', 'Quiet mode: only alarms and cards reach you', 'info'); break;
+      case 'normal': store.setKv('quiet', '0'); say('box.normal', 'Back to normal updates', 'info'); break;
+      case 'restart': say('box.restarting', 'Restarting the box', 'notable'); requestRestart(`restart asked for by ${via}`); break;
+      default: throw new EngineError(400, `unknown control ${String(action)}`);
+    }
+    return { paused: store.getKv('paused') === '1', quiet: store.getKv('quiet') === '1' };
+  }
+
+  // Someone pushed to main outside the box: offer to undo it.
+  private offerRevertPush(e: HqEvent): void {
+    const p = e.project_id ? this.hq.store.getProject(e.project_id) : null;
+    const d = e.data as { before?: string; after?: string; deleted?: boolean; branch?: string };
+    if (!p?.repo_path || !p.remote || !d.before || !d.after || d.deleted || /^0+$/.test(d.before)) return;
+    this.openCard({
+      project_id: p.id, kind: 'other', question: `Revert the outside push to ${p.default_branch} on ${p.name}?`,
+      facts: `${e.summary} The box didn't make this change, so nothing checked it.`,
+      options: [{ key: 'revert', label: 'Revert it', effect: 'adds a revert commit and pushes it' }, { key: 'keep', label: 'Keep it' }],
+      default_key: 'keep', risk: 'reversible', data: { type: 'revert_push', project_id: p.id, before: d.before, after: d.after },
+    });
+  }
+
+  // ================= views =================
+
+  board(): Board { return this.views.board(); }
+
+  items(f: { project_id?: string; states?: string[]; limit?: number }): ItemSummary[] {
+    return this.views.summarize(this.hq.store.listItems({ project_id: f.project_id, states: f.states, limit: f.limit ?? 200 }));
+  }
+
+  itemDetail(item_id: number): ItemDetail {
+    const { store } = this.hq;
+    const item = this.item(item_id);
+    const project = this.project(item.project_id);
+    const range = this.diffRange(item, project);
+    return {
+      item: this.views.summarize([item])[0],
+      project,
+      children: this.views.summarize(store.listItems({ parent_id: item.id, limit: 100 })),
+      runs: store.listRuns({ item_id: item.id, limit: 200 }),
+      events: store.listEvents({ item_id: item.id, limit: 300 }),
+      notes: store.listNotes({ item_id: item.id, limit: 200 }),
+      decisions: store.listDecisions({ item_id: item.id, limit: 100 }),
+      diffstat: range ? git.diffstat(project.repo_path!, range) : null,
+    };
+  }
+
+  private diffRange(item: Item, project: Project): string | null {
+    if (!git.isRepo(project.repo_path)) return null;
+    if (item.merge_sha) return `${item.merge_sha}^1..${item.merge_sha}`;
+    if (item.branch && git.gitSync(project.repo_path, ['rev-parse', '--verify', '--quiet', `refs/heads/${item.branch}`]) !== null) return `${project.default_branch}...${item.branch}`;
+    return null;
+  }
+
+  diff(item_id: number): string {
+    const item = this.item(item_id);
+    const project = this.project(item.project_id);
+    const range = this.diffRange(item, project);
+    return range ? git.patch(project.repo_path!, range) : '';
+  }
+
+  team(): TeamView {
+    const { settings, store } = this.hq;
+    const active = this.runner.activeRuns();
+    const queued = store.listItems({ states: ['queued'], limit: 2000 });
+    return {
+      teammates: settings.teammates.map(t => ({ ...t, active_runs: active.filter(r => r.teammate === t.id).length, queued: queued.filter(i => i.teammate === t.id).length })),
+      record: this.views.record(),
+      lessons: store.listNotes({ kind: 'lesson', limit: 30 }),
+    };
+  }
+
+  since(ts: string): SinceView {
+    const when = Number.isNaN(Date.parse(ts)) ? new Date(Date.now() - 86_400_000).toISOString() : new Date(ts).toISOString();
+    return this.views.since(when);
+  }
+
+  // ================= the team tools =================
+
+  private sourceFor(caller: string): AskOpts['source'] {
+    if (caller === 'muse' || caller === 'duet' || caller === 'grokbot') return caller;
+    return 'teammate';
+  }
+
+  private makeOps(): TeamOps {
+    const store = this.hq.store;
+    return {
+      board: (_caller, project_id) => ({
+        projects: store.listProjects(),
+        items: this.views.summarize(store.listItems({ project_id, states: ACTIVE_STATES, limit: 300 })),
+        needs_you: store.listDecisions({ status: 'open', limit: 1000 }).length,
+      }),
+
+      itemContext: (_caller, item_id) => this.itemDetail(item_id),
+
+      fileItem: (caller, p) => {
+        this.project(p.project_id);
+        const title = line(p.title, 90);
+        return this.createAndPlan(title, `${p.title}\n\n${p.body}`.trim(), {
+          project_id: p.project_id, source: this.sourceFor(caller), actor: caller,
+          outside_text: caller === 'muse' || !!p.outside_text, parent_id: p.parent_id,
+        });
+      },
+
+      nextWork: caller => store.listItems({ states: ['queued'], limit: 200 }).filter(i => i.teammate === caller),
+
+      claim: (caller, item_id) => {
+        const item = this.item(item_id);
+        const t = teammate(this.hq.settings, caller);
+        const mine = item.teammate === caller || (!item.teammate && t?.adapter === 'pull');
+        if (item.state !== 'queued' || !mine) throw new EngineError(409, `#${item_id} isn't waiting for ${caller} (it's ${item.state}${item.teammate ? `, for ${item.teammate}` : ''})`);
+        const it = this.set(item_id, { state: 'running', teammate: caller, attempts: item.attempts + 1 });
+        const run = store.createRun({
+          item_id, project_id: item.project_id, teammate: caller, role: this.branchWork(item, this.project(item.project_id)) ? 'builder' : 'researcher',
+          adapter: 'pull', model_requested: item.model ?? t?.default_model ?? 'unknown', effort_requested: item.effort ?? t?.default_effort ?? 'unknown', status: 'running',
+        });
+        this.emit(it, 'run.started', `${t?.name ?? caller} picked up #${item_id}: ${item.title}`, 'info', { role: run.role, pull: true }, caller, run.id);
+        return it;
+      },
+
+      handoff: (caller, item_id, h) => {
+        let item = this.item(item_id);
+        // A teammate the box started may hand off through the tool too; its run finishes normally.
+        if (this.runner.stashHandoff(item_id, caller, h)) return item;
+        let run = store.listRuns({ item_id, statuses: ['running'], limit: 10 }).find(r => r.adapter === 'pull' && r.teammate === caller);
+        if (!run) {
+          if (item.state === 'queued' && item.teammate === caller) { this.ops.claim(caller, item_id); item = this.item(item_id); run = store.listRuns({ item_id, limit: 1 })[0]; }
+          else throw new EngineError(409, `#${item_id} isn't claimed by ${caller}`);
+        }
+        const final = store.updateRun(run.id, { status: 'succeeded', ended_at: new Date().toISOString(), handoff: h, result_text: h.did, last_output_at: new Date().toISOString() });
+        this.emit(item, 'run.finished', `${teammate(this.hq.settings, caller)?.name ?? caller} handed off #${item_id}: ${line(h.did, 140)}`, 'info', { status: 'succeeded' }, caller, run.id);
+        const result: RunResult = { status: 'succeeded', session_id: null, ran_as: null, cost_usd: null, turns: null, denials: [], result_text: h.did, handoff: h, error: null, wheel: null };
+        this.sideEffects(item, final, h);
+        void this.afterSuccess(item, final, { ...result, handoff: h }).catch(err => this.boxProblem(item, 'finishing a handoff', err));
+        return this.item(item_id);
+      },
+
+      askOwner: (caller, p) => {
+        const item = p.item_id ? this.item(p.item_id) : null;
+        if (!item && !p.project_id) throw new EngineError(400, 'say which item or project this is about');
+        if (!item && p.project_id) this.project(p.project_id);
+        const risk = p.risk ?? 'reversible';
+        return this.openCard({
+          item, project_id: item?.project_id ?? p.project_id ?? null, kind: 'question', question: p.question, facts: p.facts ?? '',
+          options: p.options, default_key: p.default_key ?? null, risk, asked_by: caller,
+          timeout_ms: risk === 'reversible' && p.default_key ? questionTimeoutMs(this.hq.settings) : null,
+        });
+      },
+
+      addNote: (caller, p) => {
+        this.project(p.project_id);
+        const item = p.item_id ? this.item(p.item_id) : null;
+        const n = this.note(item, p.project_id, p.kind ?? 'context', p.body, caller);
+        this.hq.bus.emit({ type: 'note.added', importance: 'info', actor: caller, project_id: p.project_id, item_id: item?.id ?? null, summary: `${caller} left a ${p.kind ?? 'context'} note: ${line(p.body, 120)}` });
+        return n;
+      },
+
+      wake: (caller, p) => {
+        let item = this.item(p.item_id);
+        if (p.teammate) {
+          const t = teammate(this.hq.settings, p.teammate);
+          if (!t || !t.enabled) throw new EngineError(400, `${p.teammate} isn't an enabled teammate`);
+          if (t.id !== item.teammate) {
+            item = this.set(item.id, { teammate: t.id, model: t.models.includes(item.model ?? '') ? item.model : t.default_model, effort: atLeast(item.effort, t.default_effort) });
+          }
+        }
+        if (['queued', 'stuck', 'failed', 'unverified'].includes(item.state)) {
+          if (!item.plan) { this.set(item.id, { state: 'new' }); void this.plan(item.id); }
+          else item = this.set(item.id, { state: 'queued' });
+        }
+        this.emit(item, 'item.woken', `${caller} woke #${item.id}${p.teammate ? ` for ${p.teammate}` : ''}: ${line(p.reason, 140)}`, 'info', {}, caller);
+        this.kick();
+        return this.item(item.id);
+      },
+    };
+  }
+}
+
+// "No change needed" in a handoff, in a few common phrasings.
+const NO_CHANGE = /\bno (code )?changes? (is |was |were )?(needed|required|necessary)\b|\bnothing (needed|to change)\b|\balready (done|works|working|fixed|in place|correct|handled)\b/i;
+
+function stripBlocks(text: string): string {
+  return text.replace(/```(handoff|plan|verdict)[\s\S]*?```/g, '').trim();
+}
+
+function questionTimeoutMs(settings: unknown): number {
+  const m = Number((settings as { question_timeout_minutes?: number }).question_timeout_minutes ?? 30);
+  return (Number.isFinite(m) && m > 0 ? m : 30) * 60_000;
+}

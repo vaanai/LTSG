@@ -1,0 +1,216 @@
+// Claude Code, headless. Every run pins the model and effort, loads the full
+// settings (user, project, local: never --bare), and proves what actually
+// loaded from the stream's init event. Anything weaker than asked for becomes a
+// warning on "Ran as"; any refused step makes the run "unverified".
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import type { Adapter, StartOpts, Progress, RunResult, RunHandle } from './types.ts';
+import { parseHandoff } from './types.ts';
+import type { RanAs, Wheel } from '../types.ts';
+import { runProc, teammateEnv, oneLine, describeInput, modelMatches } from './proc.ts';
+
+export const DEFAULT_CLAUDE_PERMISSION_ARGS = ['--dangerously-skip-permissions'];
+// Past this, the system text goes through a file instead of the command line.
+const MAX_INLINE_SYSTEM = 60_000;
+
+type Json = Record<string, unknown>;
+
+// What a permission flag set should make the CLI report as its mode.
+export function expectedPermissionMode(args: string[]): string {
+  if (args.includes('--dangerously-skip-permissions')) return 'bypassPermissions';
+  const i = args.indexOf('--permission-mode');
+  if (i >= 0 && args[i + 1]) return args[i + 1];
+  return 'default';
+}
+
+// Reads Claude Code's stream-json output one line at a time. Pure, so it can
+// be tested on recorded lines.
+export class ClaudeStream {
+  requestedModel: string;
+  requestedEffort: string;
+  expectedMode: string;
+  sessionId: string | null = null;
+  ranAs: RanAs | null = null;
+  lastText = '';
+  result: { text: string; isError: boolean; reason: string; cost: number | null; turns: number | null; denials: string[] } | null = null;
+
+  constructor(requestedModel: string, requestedEffort: string, expectedMode: string) {
+    this.requestedModel = requestedModel;
+    this.requestedEffort = requestedEffort;
+    this.expectedMode = expectedMode;
+  }
+
+  // Returns a progress update for the desk, or null for lines that carry none.
+  push(line: string): Progress | null {
+    let ev: Json;
+    try { ev = JSON.parse(line) as Json; } catch { return { line: oneLine(line) }; }
+    if (typeof ev.session_id === 'string' && ev.session_id) this.sessionId = ev.session_id;
+
+    if (ev.type === 'system' && ev.subtype === 'init') {
+      this.ranAs = this.readInit(ev);
+      return { session_id: this.sessionId ?? undefined, ran_as: this.ranAs, line: `started on ${this.ranAs.model ?? 'unknown model'}` };
+    }
+    if (ev.type === 'assistant') {
+      const content = ((ev.message as Json | undefined)?.content ?? []) as Json[];
+      let out: string | null = null;
+      for (const c of content) {
+        if (c.type === 'tool_use') out = oneLine(`${String(c.name)} ${describeInput(c.input)}`);
+        else if (c.type === 'text' && typeof c.text === 'string' && c.text.trim()) {
+          this.lastText = c.text;
+          out = oneLine(c.text);
+        }
+      }
+      return out ? { line: out } : null;
+    }
+    if (ev.type === 'result') {
+      const denials = Array.isArray(ev.permission_denials) ? (ev.permission_denials as unknown[]).map(denialText) : [];
+      const text = typeof ev.result === 'string' ? ev.result : this.lastText;
+      const subtype = String(ev.subtype ?? '');
+      // Why it ended, in the CLI's words (an api_error can still say subtype "success").
+      const reason = typeof ev.terminal_reason === 'string' && ev.terminal_reason !== 'completed' ? ev.terminal_reason : subtype !== 'success' ? subtype : '';
+      this.result = {
+        text,
+        isError: Boolean(ev.is_error) || subtype !== 'success',
+        reason,
+        cost: typeof ev.total_cost_usd === 'number' ? ev.total_cost_usd : null,
+        turns: typeof ev.num_turns === 'number' ? ev.num_turns : null,
+        denials,
+      };
+      return { line: this.result.isError ? `ended with an error${this.result.reason ? ` (${this.result.reason})` : ''}` : 'finished' };
+    }
+    return null;
+  }
+
+  private readInit(ev: Json): RanAs {
+    const warnings: string[] = [];
+    const model = typeof ev.model === 'string' ? ev.model : undefined;
+    if (!model) warnings.push('The run did not report which model loaded');
+    else if (!modelMatches(this.requestedModel, model)) warnings.push(`Asked for ${this.requestedModel} but ${model} loaded`);
+    const mode = typeof ev.permissionMode === 'string' ? ev.permissionMode : undefined;
+    if (mode && mode !== this.expectedMode) warnings.push(`Permission mode is ${mode}, expected ${this.expectedMode}`);
+    const servers = Array.isArray(ev.mcp_servers)
+      ? (ev.mcp_servers as Json[]).map(s => ({ name: String(s.name ?? '?'), status: String(s.status ?? 'unknown') }))
+      : [];
+    for (const s of servers) if (s.status !== 'connected') warnings.push(`MCP server ${s.name} is ${s.status}`);
+    for (const key of ['plugin_errors', 'mcp_server_errors']) {
+      const errs = ev[key];
+      if (Array.isArray(errs) && errs.length) warnings.push(`${key.replace(/_/g, ' ')}: ${oneLine(errs.map(e => typeof e === 'string' ? e : JSON.stringify(e)).join('; '), 200)}`);
+    }
+    const reportedEffort = typeof ev.effort === 'string' ? ev.effort : typeof ev.effortLevel === 'string' ? ev.effortLevel : undefined;
+    if (reportedEffort && reportedEffort !== this.requestedEffort) warnings.push(`Asked for ${this.requestedEffort} effort but ${reportedEffort} loaded`);
+    const count = (v: unknown): number | undefined => (Array.isArray(v) ? v.length : undefined);
+    return {
+      model,
+      effort: reportedEffort ?? this.requestedEffort,
+      permission_mode: mode,
+      tools: count(ev.tools),
+      mcp_servers: servers,
+      skills: count(ev.skills) ?? count(ev.slash_commands),
+      setting_sources: 'user,project,local',
+      cwd: typeof ev.cwd === 'string' ? ev.cwd : undefined,
+      version: typeof ev.claude_code_version === 'string' ? ev.claude_code_version : undefined,
+      warnings,
+    };
+  }
+}
+
+function denialText(d: unknown): string {
+  if (typeof d === 'string') return d;
+  if (d && typeof d === 'object') {
+    const o = d as Json;
+    const what = describeInput(o.tool_input);
+    return oneLine(`${String(o.tool_name ?? 'a step')}${what ? ` ${what}` : ''}`, 200);
+  }
+  return String(d);
+}
+
+export function claudeWheel(cwd: string, sessionId: string): Wheel {
+  return { kind: 'command', label: 'Open in Claude Code', value: `cd ${shellQuote(cwd)} && claude --resume ${sessionId}` };
+}
+
+function shellQuote(s: string): string {
+  return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+export const claudeAdapter: Adapter = {
+  id: 'claude',
+  supportsResume: true,
+  start(o: StartOpts, onProgress: (p: Progress) => void): RunHandle {
+    const t = o.teammate;
+    const permissionArgs = t.permission_args ?? DEFAULT_CLAUDE_PERMISSION_ARGS;
+    const args = [
+      '-p',
+      '--model', o.model,
+      '--effort', o.effort,
+      '--output-format', 'stream-json', '--verbose',
+      '--setting-sources', 'user,project,local',
+    ];
+    if (o.system) {
+      if (o.system.length > MAX_INLINE_SYSTEM) {
+        const file = join(dirname(o.logPath), 'system.md');
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, o.system);
+        args.push('--append-system-prompt-file', file);
+      } else args.push('--append-system-prompt', o.system);
+    }
+    if (o.resumeSessionId) args.push('--resume', o.resumeSessionId);
+    args.push(...permissionArgs, ...(t.args ?? []));
+    // --mcp-config takes a list, so it goes last where nothing can be mistaken for another entry.
+    if (o.mcpConfigPath) args.push('--mcp-config', o.mcpConfigPath);
+
+    const cwd = o.cwd ?? process.cwd();
+    const stream = new ClaudeStream(o.model, o.effort, expectedPermissionMode(permissionArgs));
+    let wheelSent = false;
+    const proc = runProc({
+      bin: t.bin ?? 'claude',
+      args,
+      cwd,
+      env: teammateEnv(t, { CLAUDE_CODE_EFFORT_LEVEL: o.effort }),
+      stdin: o.prompt,
+      logPath: o.logPath,
+      wallClockMs: o.wallClockMs,
+      onLine: line => {
+        const p = stream.push(line);
+        if (!p) return;
+        if (!wheelSent && stream.sessionId) {
+          p.wheel = claudeWheel(cwd, stream.sessionId);
+          p.session_id = stream.sessionId;
+          wheelSent = true;
+        }
+        onProgress(p);
+      },
+    });
+
+    const done = proc.done.then((out): RunResult => {
+      const r = stream.result;
+      const sessionId = stream.sessionId ?? o.resumeSessionId ?? null;
+      const base: RunResult = {
+        status: 'failed',
+        session_id: sessionId,
+        ran_as: stream.ranAs,
+        cost_usd: r?.cost ?? null,
+        turns: r?.turns ?? null,
+        denials: r?.denials ?? [],
+        result_text: r?.text ?? (stream.lastText || null),
+        handoff: parseHandoff(r?.text ?? stream.lastText),
+        error: null,
+        wheel: sessionId ? claudeWheel(cwd, sessionId) : null,
+      };
+      if (out.spawnError) return { ...base, error: `Could not start ${t.bin ?? 'claude'}: ${out.spawnError}` };
+      if (out.cancelled) return { ...base, status: 'cancelled', error: 'stopped by the box' };
+      if (out.timedOut) {
+        const where = stream.lastText ? oneLine(stream.lastText, 300) : 'no output yet';
+        return { ...base, status: 'timeout', error: `Unfinished after ${Math.round(o.wallClockMs / 60000)} min; here's where I stopped: ${where}` };
+      }
+      if (!r) {
+        const why = out.code === 0 ? 'ended without a result' : `exited with code ${out.code ?? out.signal}`;
+        return { ...base, error: `${why}${out.stderrTail.trim() ? `: ${out.stderrTail.trim().slice(-1500)}` : ''}` };
+      }
+      if (r.denials.length) return { ...base, status: 'unverified', error: `${r.denials.length} step(s) were refused` };
+      if (r.isError) return { ...base, error: `ended with an error${r.reason ? ` (${r.reason})` : ''}: ${oneLine(r.text ?? '', 500)}` };
+      return { ...base, status: 'succeeded' };
+    });
+
+    return { pid: proc.child.pid, cancel: proc.cancel, done };
+  },
+};

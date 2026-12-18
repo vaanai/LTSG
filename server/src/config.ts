@@ -21,6 +21,18 @@ export interface TeammateConfig {
   bin?: string;
   // extra environment for the run (non-secret, e.g. timeouts)
   env?: Record<string, string>;
+  // Permission flags for unattended runs. Claude's default is
+  // ["--dangerously-skip-permissions"], meant for the non-root builder
+  // container on the owner's server; Grok CLI's is ["--always-approve"].
+  // Set [] to run in the tool's normal permission mode.
+  permission_args?: string[];
+  // Any other CLI arguments to add to every run (e.g. ["--autocompact", "1M"]).
+  args?: string[];
+  // Names of box environment variables to pass through to this teammate
+  // (box secrets are stripped from teammate runs unless listed here).
+  pass_env?: string[];
+  // Grok cloud agents: link to an agent when the API doesn't return one; {id} is replaced.
+  agent_url?: string;
 }
 
 export interface Settings {

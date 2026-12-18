@@ -18,6 +18,8 @@ export interface StartOpts {
   mcpConfigPath?: string;    // gives the teammate the team tools (file follow-ups, ask the owner, notes)
   logPath: string;           // raw output goes here, always
   wallClockMs: number;       // runaway guard
+  repoUrl?: string | null;   // cloud teammates clone this (the project's remote URL)
+  baseRef?: string;          // the branch cloud teammates start from
 }
 
 export interface Progress {
@@ -38,6 +40,8 @@ export interface RunResult {
   handoff: Handoff | null;
   error: string | null;
   wheel: Wheel | null;
+  // Cloud teammates push their work to a branch on the remote; the box fetches it into the worktree.
+  remote_branch?: string | null;
 }
 
 export interface RunHandle {
@@ -48,6 +52,8 @@ export interface RunHandle {
 
 export interface Adapter {
   id: string;
+  // Can a later run continue the same session (warm retry)?
+  supportsResume: boolean;
   start(opts: StartOpts, onProgress: (p: Progress) => void): RunHandle;
 }
 

@@ -1,0 +1,221 @@
+// Small git helpers. No shell: every call is execFile with an argument list.
+// Anything that writes to a repo goes through that repo's queue, so merges,
+// reverts and new worktrees never trip over each other (the merge queue).
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, symlinkSync, readFileSync, appendFileSync, lstatSync } from 'node:fs';
+import { join, dirname, resolve, isAbsolute } from 'node:path';
+
+export interface GitOut { ok: boolean; stdout: string; stderr: string; code: number }
+
+const IDENTITY = ['-c', 'user.name=HQ', '-c', 'user.email=hq@localhost'];
+
+export function git(cwd: string, args: string[], timeoutMs = 120_000): Promise<GitOut> {
+  return new Promise(res => {
+    execFile('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
+      const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
+      res({ ok: !err, stdout: String(stdout), stderr: String(stderr || (err && !stderr ? err.message : '')), code });
+    });
+  });
+}
+
+// Reads only, for the desk's synchronous views (diffstat, patch).
+export function gitSync(cwd: string, args: string[]): string | null {
+  try {
+    return execFileSync('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000 });
+  } catch { return null; }
+}
+
+// ---- the per-repo queue ----
+const queues = new Map<string, Promise<unknown>>();
+export function withRepo<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(repo);
+  const prev = queues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  queues.set(key, next.catch(() => undefined));
+  return next;
+}
+
+export function isRepo(path: string | null | undefined): path is string {
+  return !!path && existsSync(path) && gitSync(path, ['rev-parse', '--git-dir']) !== null;
+}
+
+export function slugify(s: string, max = 40): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, max).replace(/-+$/g, '') || 'work';
+}
+
+export function branchFor(itemId: number, title: string): string {
+  return `hq/${itemId}-${slugify(title)}`;
+}
+
+async function hasIdentity(cwd: string): Promise<boolean> {
+  return (await git(cwd, ['config', 'user.email'])).stdout.trim() !== '';
+}
+
+// Creates (or reuses) a worktree. With a branch, work lands on that branch;
+// with detach, it's a read-only snapshot for research.
+export async function ensureWorktree(repo: string, path: string, base: string, opt: { branch?: string; detach?: boolean }): Promise<GitOut> {
+  if (existsSync(join(path, '.git'))) return { ok: true, stdout: '', stderr: '', code: 0 };
+  return withRepo(repo, async () => {
+    mkdirSync(dirname(path), { recursive: true });
+    await git(repo, ['worktree', 'prune']);
+    let out: GitOut;
+    if (opt.detach) out = await git(repo, ['worktree', 'add', '--detach', path, base]);
+    else {
+      const exists = (await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${opt.branch}`])).ok;
+      out = exists ? await git(repo, ['worktree', 'add', path, opt.branch!]) : await git(repo, ['worktree', 'add', '-b', opt.branch!, path, base]);
+    }
+    if (out.ok) linkDependencies(repo, path);
+    return out;
+  });
+}
+
+// A fresh worktree has no node_modules, so the checks would fail for reasons
+// that have nothing to do with the work. Link the main checkout's ones in, and
+// keep the links out of commits.
+function linkDependencies(repo: string, wt: string): void {
+  const found: string[] = [];
+  const walk = (rel: string, depth: number): void => {
+    let entries: string[] = [];
+    try { entries = readdirSync(join(repo, rel)); } catch { return; }
+    for (const e of entries) {
+      if (e === '.git') continue;
+      const r = rel ? `${rel}/${e}` : e;
+      if (e === 'node_modules') { found.push(r); continue; }
+      if (depth < 2) {
+        try { if (lstatSync(join(repo, r)).isDirectory()) walk(r, depth + 1); } catch { /* skip */ }
+      }
+    }
+  };
+  walk('', 0);
+  if (!found.length) return;
+  for (const r of found) {
+    const target = join(wt, r);
+    if (existsSync(target) || !existsSync(dirname(target))) continue;
+    try { symlinkSync(join(repo, r), target, 'dir'); } catch { /* not fatal */ }
+  }
+  const common = gitSync(repo, ['rev-parse', '--git-common-dir'])?.trim();
+  if (!common) return;
+  const exclude = join(isAbsolute(common) ? common : join(repo, common), 'info', 'exclude');
+  try {
+    const cur = existsSync(exclude) ? readFileSync(exclude, 'utf8') : '';
+    if (!/^node_modules$/m.test(cur)) {
+      mkdirSync(dirname(exclude), { recursive: true });
+      appendFileSync(exclude, `${cur && !cur.endsWith('\n') ? '\n' : ''}# linked into HQ worktrees\nnode_modules\n`);
+    }
+  } catch { /* not fatal */ }
+}
+
+export async function removeWorktree(repo: string, path: string | null): Promise<void> {
+  if (!path) return;
+  await withRepo(repo, async () => {
+    await git(repo, ['worktree', 'remove', '--force', path]);
+    await git(repo, ['worktree', 'prune']);
+  });
+}
+
+// Commits anything the teammate left uncommitted, so finished work is never lost.
+export async function commitLeftovers(wt: string, message: string): Promise<boolean> {
+  const status = await git(wt, ['status', '--porcelain']);
+  if (!status.ok || !status.stdout.trim()) return false;
+  await git(wt, ['add', '-A']);
+  const id = (await hasIdentity(wt)) ? [] : IDENTITY;
+  return (await git(wt, [...id, 'commit', '-q', '-m', message])).ok;
+}
+
+export async function commitsAhead(repo: string, base: string, head: string): Promise<number> {
+  const out = await git(repo, ['rev-list', '--count', `${base}..${head}`]);
+  return out.ok ? Number(out.stdout.trim()) || 0 : 0;
+}
+
+export interface DiffStat { files: { path: string; added: number; removed: number }[]; summary: string }
+
+export function diffstat(repo: string, range: string): DiffStat | null {
+  const out = gitSync(repo, ['diff', '--numstat', range]);
+  if (out === null) return null;
+  const files = out.split('\n').filter(Boolean).map(l => {
+    const [a, r, ...p] = l.split('\t');
+    return { path: p.join('\t'), added: a === '-' ? 0 : Number(a), removed: r === '-' ? 0 : Number(r) };
+  });
+  const added = files.reduce((s, f) => s + f.added, 0);
+  const removed = files.reduce((s, f) => s + f.removed, 0);
+  return { files, summary: `${files.length} file${files.length === 1 ? '' : 's'} changed, +${added} −${removed}` };
+}
+
+export function patch(repo: string, range: string): string {
+  return gitSync(repo, ['diff', '--no-color', range]) ?? '';
+}
+
+export function diffSize(repo: string, range: string): number {
+  const s = diffstat(repo, range);
+  return s ? s.files.reduce((n, f) => n + f.added + f.removed, 0) : Number.MAX_SAFE_INTEGER;
+}
+
+export type MergeOutcome = { ok: true; sha: string } | { ok: false; conflict: boolean; error: string };
+
+// Merges a branch into the default branch in the main checkout, with a merge
+// commit so it can be undone in one step. A conflict is aborted cleanly.
+export function merge(repo: string, branch: string, base: string, message: string): Promise<MergeOutcome> {
+  return withRepo(repo, async () => {
+    const cur = (await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim();
+    if (cur !== base) return { ok: false, conflict: false, error: `the main checkout at ${repo} is on "${cur}", not "${base}"` };
+    const id = (await hasIdentity(repo)) ? [] : IDENTITY;
+    const out = await git(repo, [...id, 'merge', '--no-ff', '--no-edit', '-m', message, branch]);
+    if (!out.ok) {
+      const files = (await git(repo, ['diff', '--name-only', '--diff-filter=U'])).stdout.trim().split('\n').filter(Boolean);
+      await git(repo, ['merge', '--abort']);
+      return files.length
+        ? { ok: false, conflict: true, error: `merge conflict in ${files.join(', ')}` }
+        : { ok: false, conflict: false, error: (out.stderr || out.stdout).trim().slice(-1500) };
+    }
+    return { ok: true, sha: (await git(repo, ['rev-parse', 'HEAD'])).stdout.trim() };
+  });
+}
+
+export function push(repo: string, remote: string, branch: string): Promise<GitOut> {
+  return withRepo(repo, () => git(repo, ['push', remote, branch], 300_000));
+}
+
+// Undoes a merge commit with a new commit (history keeps both).
+export function revertMerge(repo: string, sha: string, base: string): Promise<{ ok: boolean; sha?: string; error?: string }> {
+  return withRepo(repo, async () => {
+    const cur = (await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim();
+    if (cur !== base) return { ok: false, error: `the main checkout is on "${cur}", not "${base}"` };
+    const parents = (await git(repo, ['rev-list', '--parents', '-n', '1', sha])).stdout.trim().split(' ').length - 1;
+    const id = (await hasIdentity(repo)) ? [] : IDENTITY;
+    const out = await git(repo, [...id, 'revert', '--no-edit', ...(parents > 1 ? ['-m', '1'] : []), sha]);
+    if (!out.ok) { await git(repo, ['revert', '--abort']); return { ok: false, error: (out.stderr || out.stdout).trim().slice(-1500) }; }
+    return { ok: true, sha: (await git(repo, ['rev-parse', 'HEAD'])).stdout.trim() };
+  });
+}
+
+// Undoes a range of commits someone pushed to the remote's default branch.
+export function revertPushed(repo: string, remote: string, base: string, before: string, after: string): Promise<{ ok: boolean; error?: string }> {
+  return withRepo(repo, async () => {
+    const steps: string[][] = [
+      ['fetch', remote, base],
+      ['merge', '--ff-only', `${remote}/${base}`],
+      ['revert', '--no-edit', `${before}..${after}`],
+    ];
+    const id = (await hasIdentity(repo)) ? [] : IDENTITY;
+    for (const s of steps) {
+      const out = await git(repo, s[0] === 'revert' ? [...id, ...s] : s, 300_000);
+      if (!out.ok) {
+        if (s[0] === 'revert') await git(repo, ['revert', '--abort']);
+        return { ok: false, error: `git ${s[0]} failed: ${(out.stderr || out.stdout).trim().slice(-800)}` };
+      }
+    }
+    const p = await git(repo, ['push', remote, base], 300_000);
+    return p.ok ? { ok: true } : { ok: false, error: `reverted locally but the push failed: ${p.stderr.trim().slice(-800)}` };
+  });
+}
+
+// Brings a cloud teammate's branch from the remote into the item's worktree.
+export async function adoptRemoteBranch(wt: string, remote: string, branch: string): Promise<GitOut> {
+  const f = await git(wt, ['fetch', remote, branch], 300_000);
+  if (!f.ok) return f;
+  return git(wt, ['reset', '--hard', 'FETCH_HEAD']);
+}
+
+export function remoteUrl(repo: string, remote: string): string | null {
+  return gitSync(repo, ['remote', 'get-url', remote])?.trim() || null;
+}
