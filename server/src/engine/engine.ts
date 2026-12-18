@@ -1489,6 +1489,17 @@ export class Engine implements EngineApi {
         return item;
       }
       case 'retry': {
+        // A split item is retried through its pieces: the ones that didn't land go again.
+        if (this.isSplit(item)) {
+          if (text) this.note(item, null, 'owner', text, 'owner');
+          const kids = this.hq.store.listItems({ parent_id: item.id, limit: 100 }).filter(k => ['failed', 'stuck', 'unverified'].includes(k.state));
+          if (!kids.length) throw new EngineError(409, `none of #${item.id}'s pieces failed or got stuck, so there's nothing to try again; retry a piece itself`);
+          this.withdrawCards(item.id);
+          const it = this.set(item.id, { state: 'running' });
+          for (const k of kids) this.itemAction(k.id, 'retry', text);
+          this.emit(it, 'item.requeued', `Trying the pieces of #${item.id} that didn't land again`, 'info', {}, 'owner');
+          return this.item(item.id);
+        }
         stopRuns();
         if (text) this.note(item, null, 'owner', text, 'owner');
         // He may have just signed the tool in: try now rather than at the next check.

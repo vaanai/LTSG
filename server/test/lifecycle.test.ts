@@ -201,3 +201,18 @@ test('after a restart, a split item waits for its pieces and an interrupted auto
   assert.ok(existsSync(join(repos.auto, 'GREEN.md')));
   assert.equal(store.listDecisions({ item_id: green.id }).length, 0, 'no card for a project that merges on green');
 });
+
+test('retrying a split item retries its pieces that failed, not the whole ask as one run', async () => {
+  const { store } = hq;
+  const pieces = [
+    { title: 'good piece', teammate: 'mock', model: 'mock', effort: 'high', brief: 'ok', done_when: '', risks: [] },
+    { title: 'bad piece', teammate: 'mock', model: 'mock', effort: 'high', brief: 'bad', done_when: '', risks: [] },
+  ];
+  const parent = store.createItem({ project_id: 'auto', title: 'Split again', body: 'both', kind: 'research', state: 'failed', teammate: 'mock', model: 'mock', effort: 'high', plan: { kind: 'research', summary: '', pieces } });
+  const kids = pieces.map(p => store.createItem({ project_id: 'auto', parent_id: parent.id, title: p.title, body: 'mock:question', kind: 'research', state: 'failed', teammate: 'mock', model: 'mock', effort: 'high', failures: 3, plan: { kind: 'research', summary: '', pieces: [p] } }));
+  engine.itemAction(parent.id, 'retry');
+  assert.equal(state(parent.id), 'running');
+  await waitFor('pieces done', () => kids.every(k => state(k.id) === 'done'));
+  await waitFor('parent done', () => state(parent.id) === 'done');
+  assert.equal(store.listRuns({ item_id: parent.id, limit: 10 }).length, 0);
+});
