@@ -168,7 +168,30 @@ export class Engine implements EngineApi {
       this.emit(item, 'item.requeued', `#${item.id} picks up again after the box restarted`, 'info');
     }
     if (left.length) log('info', `recovered ${left.length} run(s) from before the restart`);
+    // Best-of-N attempts live only in memory while they run, so a restart orphans their
+    // worktrees and branches. Nothing is running yet, so all but what the item kept go.
+    const since = new Date(Date.now() - 14 * 24 * 3600_000).toISOString();
+    for (const item of store.listItems({ since, limit: 5000 })) {
+      if ((this.piece(item)?.attempts ?? 1) > 1) this.sweepAttempts(item);
+    }
     this.rescue(0);
+  }
+
+  // Removes a best-of-N group's attempt worktrees and branches, keeping the one the item
+  // carries on (a failed group keeps its first attempt as the item's branch). The removals
+  // are queued on the repo in order, ahead of any new worktree made for the item.
+  private sweepAttempts(item: Item): void {
+    const project = this.hq.store.getProject(item.project_id);
+    if (!project?.repo_path || !git.isRepo(project.repo_path)) return;
+    const repo = project.repo_path;
+    const left = git.attemptLeftovers(repo, this.worktreeBase(item), git.branchFor(item.id, item.title));
+    const keepWt = item.worktree && existsSync(item.worktree) ? realpathSync(item.worktree) : null;
+    const worktrees = left.worktrees.filter(w => w !== keepWt);
+    const branches = left.branches.filter(b => b !== item.branch);
+    if (!worktrees.length && !branches.length) return;
+    for (const w of worktrees) void git.removeWorktree(repo, w);
+    for (const b of branches) void git.deleteBranch(repo, b);
+    log('info', `#${item.id}: cleared ${worktrees.length} attempt worktree(s) and ${branches.length} branch(es) left from before the restart`);
   }
 
   private tick(): void {

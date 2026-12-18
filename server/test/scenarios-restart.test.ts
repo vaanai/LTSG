@@ -227,13 +227,10 @@ test('killed while two attempts run: the work comes back and merges once', async
   await killBox();
 });
 
-// Found by this scenario: while attempts run, the item has no worktree of its own
-// (the members' -a1/-a2 worktrees live only in the engine's memory). After a
-// restart, recover() sees a lost group and starts the item fresh on a new branch
-// and worktree, and nothing removes the attempts' worktrees and branches.
-test('killed while two attempts run: no attempt worktree or branch is left over', {
-  todo: 'a best-of-N group lost in a restart leaves its -aN worktrees and branches behind for good (engine.ts recover)',
-}, async () => {
+// While attempts run, the item has no worktree of its own (the members' -a1/-a2
+// worktrees live only in the engine's memory). After a restart, recover() starts
+// the item fresh on a new branch and clears the attempts' worktrees and branches.
+test('killed while two attempts run: no attempt worktree or branch is left over', async () => {
   assert.ok(bestOfTwo, 'runs after the test above');
   const worktrees = sh(repo, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).map(l => l.slice(9));
   assert.deepEqual(worktrees.filter(w => w.includes(`/worktrees/demo/${bestOfTwo}-`)), [], 'no attempt worktree is left on disk');

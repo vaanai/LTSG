@@ -2,8 +2,8 @@
 // Anything that writes to a repo goes through that repo's queue, so merges,
 // reverts and new worktrees never trip over each other (the merge queue).
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, symlinkSync, readFileSync, appendFileSync, lstatSync } from 'node:fs';
-import { join, dirname, resolve, isAbsolute } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, symlinkSync, readFileSync, appendFileSync, lstatSync, realpathSync } from 'node:fs';
+import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { withoutSecrets } from '../adapters/proc.ts';
 
 export interface GitOut { ok: boolean; stdout: string; stderr: string; code: number }
@@ -140,6 +140,30 @@ export async function removeWorktree(repo: string, path: string | null): Promise
     await git(repo, ['worktree', 'remove', '--force', path]);
     await git(repo, ['worktree', 'prune']);
   });
+}
+
+// What a best-of-N group made for its attempts and may have left behind when the
+// box stopped mid-group: worktrees next to `worktreeBase` named `-a<k>` (or a
+// fresh folder beside one) and branches `<branchBase>-a<k>` (or `-a<k>-<n>`).
+// Reads only; the caller decides what the item still needs.
+export function attemptLeftovers(repo: string, worktreeBase: string, branchBase: string): { worktrees: string[]; branches: string[] } {
+  const real = (p: string): string => { try { return join(realpathSync(dirname(p)), basename(p)); } catch { return resolve(p); } };
+  const base = real(worktreeBase);
+  const isAttemptPath = (p: string): boolean => p.startsWith(`${base}-a`) && /^\d/.test(p.slice(base.length + 2));
+  const isAttemptBranch = (b: string): boolean => b.startsWith(`${branchBase}-a`) && /^\d+(-\d+)?$/.test(b.slice(branchBase.length + 2));
+  const worktrees: string[] = [];
+  const branches = new Set<string>();
+  let path = '';
+  for (const l of (gitSync(repo, ['worktree', 'list', '--porcelain']) ?? '').split('\n')) {
+    if (l.startsWith('worktree ')) {
+      path = l.slice(9);
+      if (isAttemptPath(path)) worktrees.push(path);
+    } else if (l.startsWith('branch refs/heads/') && isAttemptPath(path)) branches.add(l.slice(18));
+  }
+  for (const b of (gitSync(repo, ['for-each-ref', '--format=%(refname:short)', `refs/heads/${branchBase}-a*`]) ?? '').split('\n')) {
+    if (b && isAttemptBranch(b)) branches.add(b);
+  }
+  return { worktrees, branches: [...branches] };
 }
 
 // Through the repo's queue, so it never races a worktree being made or a merge.
