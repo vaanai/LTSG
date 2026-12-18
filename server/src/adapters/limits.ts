@@ -128,3 +128,26 @@ function oneLine(s: string, max: number): string {
   const t = s.replace(/\s+/g, ' ').trim();
   return t.length > max ? t.slice(0, max - 1) + '…' : t;
 }
+
+// ---- not signed in ----
+// A run that failed because the tool isn't signed in on the box didn't fail on
+// its merits either. Its work waits (same teammate, same model) until someone
+// signs in; the box checks again now and then. Only read when the run already
+// ended with an error, so an answer that talks about logins never counts.
+const LOGIN = /(not (signed|logged) in|please (run )?\/login|run \/login|invalid api[ _-]?key|invalid x-api-key|invalid bearer token|authentication[_ ](error|failed|required)|oauth token (has )?(expired|been revoked|is invalid)|api error:? ?401\b|\b401\b.{0,40}(unauthori[sz]ed|authenticat|api key|token)|unauthori[sz]ed.{0,40}\b401\b)/i;
+
+export function detectLogin(text: string | null | undefined, opts: { errored: boolean; short?: boolean }): string | null {
+  if (!opts.errored) return null;
+  const t = String(text ?? '').trim();
+  if (!t) return null;
+  // Long prose or code is a teammate talking about logins, not the tool refusing to start.
+  if (opts.short && (t.length > 600 || t.includes('```'))) return null;
+  // One plugged-in server (MCP) refusing a token is that server's problem, not the tool's own sign-in.
+  const hit = t.split('\n').find(l => LOGIN.test(l) && !/\bmcp\b/i.test(l));
+  return hit ? oneLine(hit, 300) : null;
+}
+
+export const loginError = (message: string): string => `login: ${message}`;
+export const isLoginError = (error: string | null | undefined): boolean => typeof error === 'string' && error.startsWith('login:');
+// A hold (limit or login) is never the teammate's failure.
+export const isHoldError = (error: string | null | undefined): boolean => isLimitError(error) || isLoginError(error);

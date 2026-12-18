@@ -14,8 +14,9 @@ import { Store } from '../src/store/db.ts';
 import { Bus } from '../src/engine/hq.ts';
 import type { Hq } from '../src/engine/hq.ts';
 import { Engine } from '../src/engine/engine.ts';
-import { ClaudeStream, expectedPermissionMode, claudeLimit } from '../src/adapters/claude.ts';
-import { detectLimit, parseReset, nextClockTime } from '../src/adapters/limits.ts';
+import { ClaudeStream, expectedPermissionMode, claudeLimit, claudeLogin } from '../src/adapters/claude.ts';
+import { detectLimit, parseReset, nextClockTime, detectLogin } from '../src/adapters/limits.ts';
+import { loginHold, loginAdvice } from '../src/engine/holds.ts';
 import { createGrokCloudAdapter } from '../src/adapters/grok-cloud.ts';
 import { parsePlan, normalizePlan, heuristicPlan } from '../src/engine/planner.ts';
 import { runChecks } from '../src/engine/checks.ts';
@@ -556,4 +557,61 @@ test('the box remembers the commits it pushes, so GitHub reports of them are not
   } finally {
     sh(repo, 'remote', 'remove', 'origin');
   }
+});
+
+test('a teammate that is not signed in holds its work, says so once, checks again, and picks up warm', async () => {
+  const failedBefore = engine.team().record.find(r => r.teammate === 'mock' && r.kind === 'research')?.failed ?? 0;
+  const a = engine.launch({ project_id: 'demo', teammate: 'mock', model: 'mock', effort: 'xhigh', title: 'Needs a login', body: 'mock:login mock:question', kind: 'research' });
+  await waitFor('held', () => !!loginHold(hq, 'mock') && state(a.id) === 'queued');
+  const first = hq.store.listRuns({ item_id: a.id })[0];
+  assert.equal(first.status, 'failed');
+  assert.match(first.error!, /^login:/);
+  assert.equal(hq.store.getItem(a.id)!.failures, 0, 'a missing sign-in is not the teammate\'s failure');
+  assert.equal(engine.items({}).find(i => i.id === a.id)!.waiting_on, 'Practice teammate needs signing in on the box');
+
+  const b = engine.launch({ project_id: 'demo', teammate: 'mock', model: 'mock', effort: 'high', title: 'Also waits for the login', body: 'mock:question', kind: 'research' });
+  await new Promise(r => setTimeout(r, 700));
+  assert.equal(state(b.id), 'queued');
+  assert.equal(hq.store.listRuns({ item_id: b.id }).length, 0, 'held work does not start before the check');
+  const needed = hq.store.listEvents({ limit: 1000 }).filter(e => e.type === 'login.needed');
+  assert.equal(needed.length, 1, 'said once per window');
+  assert.equal(needed[0].importance, 'alarm');
+  assert.match(needed[0].summary, /isn't signed in on the box/);
+
+  // The recheck comes due: one item goes through, gets in, and the rest follow.
+  const h = loginHold(hq, 'mock')!;
+  hq.store.setKv('login:mock', JSON.stringify({ ...h, recheck_at: new Date(Date.now() - 1000).toISOString() }));
+  await waitFor('both done', () => state(a.id) === 'done' && state(b.id) === 'done', 10_000);
+  const runs = hq.store.listRuns({ item_id: a.id });
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0].resume_of, runs[1].id, 'picks up in the same session');
+  assert.equal(runs[0].effort_requested, 'xhigh', 'never weaker than asked');
+  assert.equal(loginHold(hq, 'mock'), null);
+  assert.ok(hq.store.listEvents({ limit: 1000 }).some(e => e.type === 'login.cleared' && e.data.why === 'signed_in'));
+  assert.equal(hq.store.listEvents({ limit: 1000 }).filter(e => e.type === 'login.needed').length, 1);
+
+  // A new window is said again; his Resume clears it at once.
+  const c = engine.launch({ project_id: 'demo', teammate: 'mock', model: 'mock', effort: 'high', title: 'Signed out again', body: 'mock:login mock:question', kind: 'research' });
+  await waitFor('held again', () => !!loginHold(hq, 'mock') && state(c.id) === 'queued');
+  assert.equal(hq.store.listEvents({ limit: 1000 }).filter(e => e.type === 'login.needed').length, 2);
+  engine.control('resume', 'owner');
+  await waitFor('done after resume', () => state(c.id) === 'done');
+  assert.ok(hq.store.listEvents({ limit: 1000 }).some(e => e.type === 'login.cleared' && e.data.why === 'owner'));
+  assert.equal(engine.team().record.find(r => r.teammate === 'mock' && r.kind === 'research')!.failed, failedBefore, 'not counted against the teammate');
+});
+
+test('sign-in failures are read from what Claude says, only when the run failed', () => {
+  assert.match(detectLogin('Invalid API key · Please run /login', { errored: true })!, /Invalid API key/);
+  assert.ok(detectLogin('API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired"}}', { errored: true }));
+  assert.equal(detectLogin('Invalid API key · Please run /login', { errored: false }), null, 'a finished run never counts');
+  assert.equal(detectLogin('MCP server "hq" failed: HTTP 401 Unauthorized', { errored: true }), null, 'one MCP server refusing a token is not the tool\'s own login');
+  assert.equal(detectLogin('tests failed: expected 200, got 500', { errored: true }), null);
+  const claude: TeammateConfig = { ...mock, id: 'claude', name: 'Claude Code', adapter: 'claude', vendor: 'anthropic', bin: 'claude' };
+  assert.equal(loginAdvice(claude, 'claude'), "Claude isn't signed in on the box. Run `claude setup-token` as the hq user.");
+  const s = new ClaudeStream('opus', 'high', 'bypassPermissions');
+  s.push(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login', session_id: 's', permission_denials: [] }));
+  assert.match(claudeLogin(s, { code: 1, stderrTail: '' })!, /Please run \/login/);
+  const ok = new ClaudeStream('opus', 'high', 'bypassPermissions');
+  ok.push(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'Fixed the "not signed in" banner.\n```handoff\n{"did":"x"}\n```', session_id: 's', permission_denials: [] }));
+  assert.equal(claudeLogin(ok, { code: 0, stderrTail: '' }), null);
 });

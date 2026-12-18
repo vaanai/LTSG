@@ -7,7 +7,7 @@ import { Empty, ErrorLine, Loading } from '../components/bits';
 import { useEvents } from '../live/store';
 import { useDebounced } from '../lib/debounce';
 import { isProgress } from '../lib/events';
-import { between, clock, isLimitError, limitText, money } from '../lib/format';
+import { between, clock, isLimitError, limitText, isLoginError, loginText, money } from '../lib/format';
 
 const STATUSES = ['starting', 'running', 'succeeded', 'failed', 'unverified', 'cancelled', 'timeout'];
 
@@ -78,7 +78,9 @@ export function Runs() {
                     </td>
                     <td>{isLimitError(r.error)
                       ? <span className="status status-limit" title={limitText(r.error)}>waiting (limit)</span>
-                      : <span className={`status status-${r.status}`}>{r.status}</span>}</td>
+                      : isLoginError(r.error)
+                        ? <span className="status status-limit" title={loginText(r.error)}>waiting (sign-in)</span>
+                        : <span className={`status status-${r.status}`}>{r.status}</span>}</td>
                     <td>{money(r.cost_usd)}</td>
                     <td>{between(r.started_at, r.ended_at)}</td>
                     <td className="muted small">{clock(r.started_at)}</td>

@@ -7,7 +7,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { Handoff, HqEvent, ItemDetail, ItemSummary, Run } from '../api/types';
 import { isProgress, progressLine } from '../lib/events';
-import { ago, clock, dur, isLimitWait, stateTone } from '../lib/format';
+import { ago, clock, dur, isLimitWait, isLoginWait, stateTone } from '../lib/format';
 import { useEvents } from '../live/store';
 import { useUi } from '../lib/ui';
 import { StatePill, WhoTag } from './bits';
@@ -67,6 +67,9 @@ export function ItemChip({ item, now, showProject = false }: { item: ItemSummary
 export function Waiting({ on }: { on: string }) {
   if (isLimitWait(on)) {
     return <span className="waiting waiting-limit" title="A usage limit is resting. Nothing failed; it picks up by itself when the limit resets.">⏸ waits on <b>{on}</b></span>;
+  }
+  if (isLoginWait(on)) {
+    return <span className="waiting waiting-limit" title="The tool isn't signed in on the box. Nothing failed; it picks up once it's signed in (the box checks every 15 minutes, or press Resume).">⏸ waits: <b>{on}</b></span>;
   }
   return <span className="waiting">waits on <b>{on}</b></span>;
 }

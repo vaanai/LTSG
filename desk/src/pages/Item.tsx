@@ -11,7 +11,7 @@ import { DiffView } from '../components/DiffView';
 import { ItemChip, Waiting } from '../components/ItemChip';
 import { useEvents, useLive } from '../live/store';
 import { isProgress, progressLine } from '../lib/events';
-import { ago, between, clock, isLimitError, limitText, money } from '../lib/format';
+import { ago, between, clock, isLimitError, limitText, isLoginError, loginText, money } from '../lib/format';
 import { hasModifier, isTyping } from '../lib/keys';
 import { useNow } from '../lib/useNow';
 import { useUi } from '../lib/ui';
@@ -78,6 +78,7 @@ export function ItemPage() {
   const otherNotes = detail.notes.filter(n => !['check', 'review', 'handoff', 'owner'].includes(n.kind));
   const verdict = reviewNotes.map(n => parseReview(n.body)).find(v => v.verdict !== null);
   const limitRun = runs[0] && isLimitError(runs[0].error) ? runs[0] : null;
+  const loginRun = runs[0] && isLoginError(runs[0].error) ? runs[0] : null;
   const events = [...detail.events].sort((a, b) => b.id - a.id);
   const checkEvents = events.filter(e => e.type.startsWith('check'));
   const progress = mergeLines(liveLines, events.filter(isProgress));
@@ -111,6 +112,12 @@ export function ItemPage() {
       {limitRun && !['done', 'cancelled', 'undone'].includes(item.state) && (
         <div className="banner banner-limit" role="status">
           <span><b>Resting until a usage limit resets.</b> {limitText(limitRun.error) || 'The vendor limit was reached.'} Nothing failed; the box picks it up again by itself.</span>
+        </div>
+      )}
+
+      {loginRun && !['done', 'cancelled', 'undone'].includes(item.state) && (
+        <div className="banner banner-limit" role="status">
+          <span><b>Waiting for a sign-in on the box.</b> {loginText(loginRun.error) || 'The tool isn\'t signed in.'} Nothing failed. Sign the tool in as the <code>hq</code> user (for Claude: <code>claude setup-token</code>), then press Resume or Retry; the box also checks every 15 minutes.</span>
         </div>
       )}
 
@@ -474,15 +481,16 @@ function RunCard({ run, now }: { run: Run; now: number }) {
   const warnings = ra?.warnings ?? [];
   const running = run.status === 'running' || run.status === 'starting';
   const limited = isLimitError(run.error);
+  const signedOut = isLoginError(run.error);
   const modelMismatch = ra?.model && run.model_requested && !ra.model.toLowerCase().includes(run.model_requested.toLowerCase());
   return (
-    <article className={`run ${limited ? 'run-limit' : `run-${run.status}`}`}>
+    <article className={`run ${limited || signedOut ? 'run-limit' : `run-${run.status}`}`}>
       <div className="row">
         <b>#{run.id}</b>
         <span className="tag">{run.role}</span>
         <span>{run.teammate}</span>
-        {limited
-          ? <span className="status status-limit">waiting on a limit</span>
+        {limited || signedOut
+          ? <span className="status status-limit">{signedOut ? 'waiting for a sign-in' : 'waiting on a limit'}</span>
           : <span className={`status status-${run.status}`}>{run.status}</span>}
         <span className="muted small push">
           {money(run.cost_usd)} · {run.turns ?? '—'} turns · {running ? `${between(run.started_at, null)} so far` : between(run.started_at, run.ended_at)}
@@ -511,11 +519,13 @@ function RunCard({ run, now }: { run: Run; now: number }) {
       )}
       {limited
         ? <p className="status-help status-limit-help">Paused for a usage limit: {limitText(run.error) || 'the vendor limit was reached'}. That's a wait, not a failure; the box picks it up again when the limit resets.</p>
-        : STATUS_HELP[run.status] && <p className={`status-help status-${run.status}`}>{STATUS_HELP[run.status]}</p>}
+        : signedOut
+          ? <p className="status-help status-limit-help">Couldn't start: the tool isn't signed in on the box ({loginText(run.error) || 'not signed in'}). That's a wait, not a failure; it picks up once it's signed in.</p>
+          : STATUS_HELP[run.status] && <p className={`status-help status-${run.status}`}>{STATUS_HELP[run.status]}</p>}
       {run.denials.length > 0 && (
         <div className="denials"><b>Refused steps:</b><ul>{run.denials.map((d, i) => <li key={i} className="mono small">{d}</li>)}</ul></div>
       )}
-      {run.error && !limited && <p className="error-line">{run.error}</p>}
+      {run.error && !limited && !signedOut && <p className="error-line">{run.error}</p>}
       {run.result_text && !run.handoff && <p className="small">{run.result_text.slice(0, 600)}</p>}
       <LogViewer runId={run.id} live={running} />
     </article>

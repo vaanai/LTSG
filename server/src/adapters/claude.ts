@@ -8,7 +8,7 @@ import type { Adapter, StartOpts, Progress, RunResult, RunHandle } from './types
 import { parseHandoff } from './types.ts';
 import type { RanAs, Wheel } from '../types.ts';
 import { runProc, teammateEnv, oneLine, describeInput, modelMatches, shellQuote } from './proc.ts';
-import { detectLimit, limitError } from './limits.ts';
+import { detectLimit, limitError, detectLogin, loginError } from './limits.ts';
 import type { LimitHit } from './limits.ts';
 
 export const DEFAULT_CLAUDE_PERMISSION_ARGS = ['--dangerously-skip-permissions'];
@@ -160,6 +160,16 @@ export function claudeLimit(stream: ClaudeStream, out: { code: number | null; st
   return null;
 }
 
+// Did this run fail because Claude isn't signed in on the box ("Invalid API key ·
+// Please run /login", a 401, an expired OAuth token)? Only an errored run counts.
+export function claudeLogin(stream: ClaudeStream, out: { code: number | null; stderrTail: string }): string | null {
+  const r = stream.result;
+  const errored = !r || r.isError || out.code !== 0;
+  if (!errored) return null;
+  return detectLogin(r?.text, { errored, short: true }) ?? detectLogin(r?.reason, { errored })
+    ?? detectLogin(out.stderrTail, { errored }) ?? (r ? null : detectLogin(stream.lastText, { errored, short: true }));
+}
+
 export const claudeAdapter: Adapter = {
   id: 'claude',
   supportsResume: true,
@@ -232,6 +242,8 @@ export const claudeAdapter: Adapter = {
       }
       const limit = claudeLimit(stream, out);
       if (limit) return { ...base, status: 'failed', error: limitError(limit), limit };
+      const login = claudeLogin(stream, out);
+      if (login) return { ...base, status: 'failed', error: loginError(login), login: { message: login } };
       if (!r) {
         const why = out.code === 0 ? 'ended without a result' : `exited with code ${out.code ?? out.signal}`;
         return { ...base, error: `${why}${out.stderrTail.trim() ? `: ${out.stderrTail.trim().slice(-1500)}` : ''}` };

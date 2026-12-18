@@ -15,10 +15,11 @@ import type {
   EngineApi, AskOpts, LaunchOpts, ItemAction, ControlAction, Board, ItemSummary, ItemDetail, TeamView, SinceView, TeamOps,
 } from './contract.ts';
 import type { RunResult } from '../adapters/types.ts';
-import { isLimitError, clockWords } from '../adapters/limits.ts';
+import { isLimitError, isLoginError, isHoldError, clockWords } from '../adapters/limits.ts';
 import type { LimitHit } from '../adapters/limits.ts';
 import type { TeammateConfig, Settings } from '../config.ts';
-import { heldUntil, limitOwner, repoMissing, codeKind } from './holds.ts';
+import { heldUntil, limitOwner, repoMissing, codeKind, loginHold, loginAdvice } from './holds.ts';
+import type { LoginHold } from './holds.ts';
 import type { AdapterDeps } from '../adapters/index.ts';
 import { requestRestart } from '../lifecycle.ts';
 import { rememberPush } from './pushes.ts';
@@ -39,10 +40,11 @@ import {
 const TICK_MS = 30_000;
 const CHECK_TIMEOUT_MS = 30 * 60_000;
 const WAITING_LONG_MS = 24 * 3600_000;
+const LOGIN_RECHECK_MS = 15 * 60_000;
 const ACTIVE_STATES = ['new', 'planning', 'waiting_owner', 'queued', 'running', 'checking', 'review', 'stuck', 'unverified'];
 
 // What to say to a teammate when its item starts again.
-type NextKind = 'checks' | 'owner' | 'answer' | 'restart' | 'stall' | 'conflict' | 'denied' | 'retry' | 'limit';
+type NextKind = 'checks' | 'owner' | 'answer' | 'restart' | 'stall' | 'conflict' | 'denied' | 'retry' | 'limit' | 'login';
 interface Next {
   kind: NextKind;
   body: string;
@@ -63,6 +65,7 @@ export interface EngineOptions {
   adapters?: Partial<AdapterDeps>;   // inject fetch for the Grok cloud adapter in tests
   tickMs?: number;
   promptsDir?: string;
+  loginRecheckMs?: number;           // how often one item is let through to see if a missing sign-in is fixed
 }
 
 export class Engine implements EngineApi {
@@ -91,6 +94,8 @@ export class Engine implements EngineApi {
     this.runner = new Runner(hq, { secrets: hq.secrets, ...opts.adapters });
     this.views = new Views(hq, { activeRuns: () => this.runner.activeRuns(), latestLine: id => this.runner.latestLine(id) });
     this.runner.onLimit = (t, hit) => this.noteLimit(t, hit);
+    this.runner.onLogin = (t, message) => this.noteLogin(t, message);
+    this.runner.onSignedIn = t => this.clearLogin(t, 'signed_in');
     this.ops = this.makeOps();
   }
 
@@ -327,6 +332,8 @@ export class Engine implements EngineApi {
     // The planner is at its usage limit: the item waits as new and is planned after the reset.
     const plannerT = teammate(settings, settings.planner.teammate);
     if (plannerT && startable(plannerT) && plannerT.adapter !== 'mock' && heldUntil(this.hq, plannerT.id)) return;
+    // The planner isn't signed in: the item waits as new, except the one let through to check again.
+    if (plannerT && startable(plannerT) && plannerT.adapter !== 'mock' && loginHold(this.hq, plannerT.id) && !this.takeLoginProbe(plannerT)) return;
     let item = store.getItem(itemId);
     if (!item || item.state !== 'new') return;
     this.planning.add(itemId);
@@ -350,8 +357,8 @@ export class Engine implements EngineApi {
             cwd: project.repo_path && existsSync(project.repo_path) ? project.repo_path : settings.data_dir, teamTools: true,
           });
           const { run, result } = await done;
-          if (isLimitError(result.error) && !this.stopping) {
-            // Wait for the planner rather than plan without it.
+          if (isHoldError(result.error) && !this.stopping) {
+            // Wait for the planner (limit or sign-in) rather than plan without it.
             const cur = store.getItem(itemId);
             if (cur?.state === 'planning') this.set(itemId, { state: 'new' });
             return;
@@ -510,6 +517,8 @@ export class Engine implements EngineApi {
       if (heldUntil(this.hq, t.id)) continue; // at its usage limit: waits for the reset, never a weaker stand-in
       const busy = this.workRunsActive().filter(r => r.teammate === t.id).length + [...this.starting].filter(id => store.getItem(id)?.teammate === t.id).length;
       if (busy >= t.max_parallel) continue;
+      // Not signed in: its work waits, but one item goes through every so often to check again.
+      if (loginHold(this.hq, t.id) && !this.takeLoginProbe(t)) continue;
       this.starting.add(item.id);
       store.updateItem(item.id, { state: 'running', teammate: t.id });
       void this.startWork(item.id).catch(err => {
@@ -699,7 +708,9 @@ export class Engine implements EngineApi {
       }
       const it = this.set(item.id, { teammate: keep.teammate, model: keep.model, effort: keep.effort, branch: keep.branch, worktree: keep.worktree, session_ref: keep.run?.session_id ?? null });
       // Every attempt stopped at a usage limit: nobody's work failed, it waits for the reset.
-      if (group.members.every(m => isLimitError(m.why))) return this.waitForLimit(it, keep.run!);
+      if (group.members.every(m => isHoldError(m.why))) {
+        return group.members.some(m => isLoginError(m.why)) ? this.waitForLogin(it, keep.run!) : this.waitForLimit(it, keep.run!);
+      }
       return this.attemptFailed(it.id, keep.run!, `none of the ${group.members.length} attempts passed`, keep.why ?? '', 'checks');
     }
   }
@@ -747,6 +758,7 @@ export class Engine implements EngineApi {
       return;
     }
     if (isLimitError(result.error)) return this.waitForLimit(item, run, result.limit ?? null);
+    if (isLoginError(result.error)) return this.waitForLogin(item, run);
     this.hq.store.setKv(`stalls:${itemId}`, '0');
     if (result.status === 'unverified') return this.unverified(item, run, result);
     if (result.status !== 'succeeded') {
@@ -863,11 +875,12 @@ export class Engine implements EngineApi {
         });
         ({ run: r, result } = await started.done);
         if (this.cancelReasons.get(r.id)) { this.cancelReasons.delete(r.id); return null; }
-        if (!isLimitError(result.error)) break;
+        if (!isHoldError(result.error)) break;
       }
       if (!r || !result) return null;
-      if (isLimitError(result.error)) {
-        this.note(this.item(item.id), null, 'review', `The reviewer kept stopping at ${limitOwner(t, t.id)}'s usage limit, so there's no verdict.`, t.id, r.id);
+      if (isHoldError(result.error)) {
+        const why = isLoginError(result.error) ? `couldn't sign in (${limitOwner(t, t.id)} isn't signed in on the box)` : `kept stopping at ${limitOwner(t, t.id)}'s usage limit`;
+        this.note(this.item(item.id), null, 'review', `The reviewer ${why}, so there's no verdict.`, t.id, r.id);
         return null;
       }
       const v = parseVerdict(result.result_text);
@@ -1081,10 +1094,98 @@ export class Engine implements EngineApi {
       if (this.stopping) return false;
       if (!states.includes(this.hq.store.getItem(itemId)?.state ?? '')) return false;
       const until = heldUntil(this.hq, teammateId);
-      if (!until) return true;
-      const ms = Math.min(Math.max(50, Date.parse(until) - Date.now() + 100), 30_000);
+      if (!until) {
+        const t = teammate(this.hq.settings, teammateId);
+        if (!t || !loginHold(this.hq, teammateId) || this.takeLoginProbe(t)) return true;
+      }
+      const ms = until ? Math.min(Math.max(50, Date.parse(until) - Date.now() + 100), 30_000) : 30_000;
       await new Promise<void>(r => { const t = setTimeout(r, ms); t.unref(); });
     }
+  }
+
+  // ================= not signed in =================
+
+  private loginGroup(t: TeammateConfig): TeammateConfig[] {
+    return this.hq.settings.teammates.filter(x => x.id === t.id || sameAccount(x, t));
+  }
+
+  private recheckMs(): number { return this.opts.loginRecheckMs ?? LOGIN_RECHECK_MS; }
+
+  // A run failed because its tool isn't signed in on the box: hold that login's work (never
+  // hand it to someone weaker), say so once, and let one item through now and then to check.
+  private noteLogin(t: TeammateConfig, message: string): void {
+    const { store, settings } = this.hq;
+    const group = this.loginGroup(t);
+    const already = group.some(x => loginHold(this.hq, x.id));
+    const now = Date.now();
+    const recheck = new Date(now + this.recheckMs()).toISOString();
+    for (const x of group) {
+      const cur = loginHold(this.hq, x.id);
+      const h: LoginHold = { since: cur?.since ?? new Date(now).toISOString(), recheck_at: recheck, message };
+      store.setKv(`login:${x.id}`, JSON.stringify(h));
+    }
+    if (already) return; // this window was already announced
+    const ids = new Set(group.map(x => x.id));
+    const waiting = store.listItems({ states: ['new', 'queued', 'running', 'checking'], limit: 5000 })
+      .filter(i => (i.state === 'new' ? ids.has(settings.planner.teammate) : !!i.teammate && ids.has(i.teammate))).length;
+    this.hq.bus.emit({
+      type: 'login.needed', importance: 'alarm', actor: 'box',
+      summary: `${loginAdvice(t, t.id)}${waiting ? ` ${waiting} item${waiting === 1 ? '' : 's'} wait${waiting === 1 ? 's' : ''} for it.` : ''}`,
+      data: { teammates: [...ids], items: waiting, message, recheck_minutes: Math.round(this.recheckMs() / 60_000) },
+    });
+  }
+
+  // True when work for this teammate may start now: it isn't held, or it's time for the one check.
+  private takeLoginProbe(t: TeammateConfig): boolean {
+    const h = loginHold(this.hq, t.id);
+    if (!h) return true;
+    if (Date.parse(h.recheck_at) > Date.now()) return false;
+    const next = new Date(Date.now() + this.recheckMs()).toISOString();
+    for (const x of this.loginGroup(t)) {
+      const cur = loginHold(this.hq, x.id);
+      if (cur) this.hq.store.setKv(`login:${x.id}`, JSON.stringify({ ...cur, recheck_at: next }));
+    }
+    log('info', `checking whether ${limitOwner(t, t.id)} is signed in again`);
+    return true;
+  }
+
+  // A run got through (or he resumed or retried): the hold is lifted and the work picks up.
+  private clearLogin(t: TeammateConfig, why: 'signed_in' | 'owner'): void {
+    const { store, settings } = this.hq;
+    const group = this.loginGroup(t).filter(x => loginHold(this.hq, x.id));
+    if (!group.length) return;
+    for (const x of group) store.setKv(`login:${x.id}`, '');
+    const ids = new Set(group.map(x => x.id));
+    const n = store.listItems({ states: ['new', 'queued'], limit: 5000 })
+      .filter(i => (i.state === 'new' ? ids.has(settings.planner.teammate) : !!i.teammate && ids.has(i.teammate))).length;
+    const who = limitOwner(t, t.id);
+    this.hq.bus.emit({
+      type: 'login.cleared', importance: 'info', actor: why === 'owner' ? 'owner' : 'box',
+      summary: why === 'signed_in'
+        ? `${who} is signed in again${n ? `; ${n} item${n === 1 ? '' : 's'} pick${n === 1 ? 's' : ''} up again` : ''}`
+        : `Trying ${who} again now${n ? ` (${n} item${n === 1 ? '' : 's'} waiting)` : ''}`,
+      data: { teammates: [...ids], why },
+    });
+    this.kick();
+  }
+
+  private clearAllLogins(why: 'signed_in' | 'owner'): void {
+    const said = new Set<string>();
+    for (const t of this.hq.settings.teammates) {
+      if (said.has(t.id) || !loginHold(this.hq, t.id)) continue;
+      for (const x of this.loginGroup(t)) said.add(x.id);
+      this.clearLogin(t, why);
+    }
+  }
+
+  // The item goes back in the queue as it was: same teammate, same model, warm when it can be.
+  private waitForLogin(item: Item, run: Run): void {
+    const t = teammate(this.hq.settings, run.teammate);
+    if (t && !loginHold(this.hq, t.id)) this.noteLogin(t, run.error?.replace(/^login:\s*/, '') ?? 'not signed in');
+    this.setNext(item.id, { kind: 'login', body: '', warm: !!run.session_id, role: run.role === 'retry' ? 'retry' : 'builder', teammate: run.teammate });
+    const it = this.set(item.id, { state: 'queued', teammate: run.teammate });
+    this.emit(it, 'item.waiting_login', `#${item.id} waits until ${limitOwner(t, run.teammate)} is signed in on the box`, 'info', {}, 'box', run.id);
+    this.kick();
   }
 
   // ================= what keeps work from moving =================
@@ -1364,6 +1465,9 @@ export class Engine implements EngineApi {
       case 'retry': {
         stopRuns();
         if (text) this.note(item, null, 'owner', text, 'owner');
+        // He may have just signed the tool in: try now rather than at the next check.
+        const lt = teammate(this.hq.settings, this.getNext(item.id)?.teammate ?? item.teammate);
+        if (lt && loginHold(this.hq, lt.id)) this.clearLogin(lt, 'owner');
         this.set(item.id, { failures: 0 });
         this.hq.store.setKv(`switched:${item.id}`, '');
         this.hq.store.setKv(`stalls:${item.id}`, '0');
@@ -1410,7 +1514,7 @@ export class Engine implements EngineApi {
     const say = (type: string, summary: string, importance: Importance = 'notable'): void => { this.hq.bus.emit({ type, summary, importance, actor: via }); };
     switch (action) {
       case 'pause': store.setKv('paused', '1'); say('box.paused', 'Paused: nothing new starts until you resume'); break;
-      case 'resume': store.setKv('paused', '0'); say('box.resumed', 'Resumed'); this.tick(); break;
+      case 'resume': store.setKv('paused', '0'); say('box.resumed', 'Resumed'); this.clearAllLogins('owner'); this.tick(); break;
       case 'quiet': store.setKv('quiet', '1'); say('box.quiet', 'Quiet mode: only alarms and cards reach you', 'info'); break;
       case 'normal': store.setKv('quiet', '0'); say('box.normal', 'Back to normal updates', 'info'); break;
       case 'restart': say('box.restarting', 'Restarting the box', 'notable'); requestRestart(`restart asked for by ${via}`); break;

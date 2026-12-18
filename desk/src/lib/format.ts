@@ -121,3 +121,18 @@ export function limitText(err: string | null | undefined): string {
 export function isLimitWait(waitingOn: string | null | undefined): boolean {
   return !!waitingOn && /\blimit\b/i.test(waitingOn);
 }
+
+// The tool isn't signed in on the box: the run failed with an error starting
+// "login:" and the item waits ("Claude needs signing in on the box"). Not the
+// teammate's failure; it picks up once someone signs in (or on Resume / Retry).
+export function isLoginError(err: string | null | undefined): boolean {
+  return !!err && /^\s*login:/i.test(err);
+}
+
+export function loginText(err: string | null | undefined): string {
+  return (err ?? '').replace(/^\s*login:\s*/i, '').trim();
+}
+
+export function isLoginWait(waitingOn: string | null | undefined): boolean {
+  return !!waitingOn && /needs signing in/i.test(waitingOn);
+}

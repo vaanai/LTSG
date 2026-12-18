@@ -8,6 +8,7 @@
 //   mock:question  answers without changing any code
 //   mock:limit     the first run in a session stops at a usage limit
 //                  (resets after HQ_MOCK_LIMIT_RESET_MS, default an hour)
+//   mock:login     the first run in a session fails because "Claude" isn't signed in
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -16,12 +17,13 @@ import type { Adapter, StartOpts, Progress, RunResult, RunHandle } from './types
 import { parseHandoff } from './types.ts';
 import type { RanAs } from '../types.ts';
 import { shellQuote } from './proc.ts';
-import { limitError } from './limits.ts';
+import { limitError, loginError } from './limits.ts';
 
 // Session id -> the prompt that started it, so a warm retry keeps its steering words.
 const sessions = new Map<string, string>();
-// Sessions that already hit their practice limit once.
+// Sessions that already hit their practice limit (or sign-in failure) once.
 const limited = new Set<string>();
+const signedOut = new Set<string>();
 
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((res, rej) => execFile('git', args, { cwd }, (err, out, errOut) => (err ? rej(new Error(errOut || err.message)) : res(out))));
@@ -81,6 +83,11 @@ export const mockAdapter: Adapter = {
         const resetMs = Math.max(0, Number(process.env.HQ_MOCK_LIMIT_RESET_MS ?? 3600_000));
         const limit = { message: 'Claude AI usage limit reached (practice)', resets_at: new Date(Date.now() + resetMs).toISOString(), parsed: true };
         return result('failed', limit.message, { error: limitError(limit), limit });
+      }
+      if (has('login') && !signedOut.has(sessionId)) {
+        signedOut.add(sessionId);
+        const message = 'Invalid API key · Please run /login (practice)';
+        return result('failed', message, { error: loginError(message), login: { message } });
       }
       if (has('fail')) return result('failed', 'I could not get this to work (practice failure).', { error: 'practice failure (mock:fail)' });
 

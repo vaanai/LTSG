@@ -46,6 +46,9 @@ export interface RunResult {
   // Set when the run stopped at a usage or rate limit (status 'failed', error starting "limit:").
   // The work waits for the reset on the same teammate and model; it isn't the teammate's failure.
   limit?: LimitHit | null;
+  // Set when the tool isn't signed in on the box (status 'failed', error starting "login:").
+  // The work waits for a sign-in on the same teammate; it isn't the teammate's failure.
+  login?: { message: string } | null;
 }
 
 export interface RunHandle {

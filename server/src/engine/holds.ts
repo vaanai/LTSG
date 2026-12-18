@@ -30,6 +30,33 @@ export function limitWords(hq: Hq, teammateId: string, until: string): string {
   return `${limitOwner(t, teammateId)} limit (resets ${clockWords(until, hq.settings.timezone)})`;
 }
 
+// A teammate whose tool isn't signed in on the box: its work waits (same
+// teammate, same model) and one item is let through every so often to see
+// whether someone signed in. Stored as JSON under "login:<teammate>".
+export interface LoginHold { since: string; recheck_at: string; message: string }
+
+export function loginHold(hq: Hq, teammateId: string | null | undefined): LoginHold | null {
+  if (!teammateId) return null;
+  const v = hq.store.getKv(`login:${teammateId}`);
+  if (!v) return null;
+  try {
+    const h = JSON.parse(v) as LoginHold;
+    return h && typeof h.since === 'string' ? h : null;
+  } catch { return null; }
+}
+
+// "Claude needs signing in on the box".
+export function loginWords(hq: Hq, teammateId: string): string {
+  return `${limitOwner(teammate(hq.settings, teammateId), teammateId)} needs signing in on the box`;
+}
+
+// What to tell him, once: which login and how to fix it.
+export function loginAdvice(t: TeammateConfig | undefined, id: string): string {
+  const who = limitOwner(t, id);
+  if (t?.adapter === 'claude') return `${who} isn't signed in on the box. Run \`${t.bin ?? 'claude'} setup-token\` as the hq user.`;
+  return `${who} isn't signed in on the box. Sign it in as the hq user.`;
+}
+
 // Code work needs the project's repo; a path that isn't a repo holds it.
 export function repoMissing(project: Project | null | undefined): boolean {
   if (!project?.repo_path) return false;

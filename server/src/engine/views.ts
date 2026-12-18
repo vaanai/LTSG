@@ -6,8 +6,8 @@ import { ownerPresent } from './hq.ts';
 import type { Item, Run, Decision, HqEvent } from '../types.ts';
 import type { ItemSummary, Board, RecordRow, SinceView } from './contract.ts';
 import { teammate, startOfDay, daysAgo, median, line } from './util.ts';
-import { heldUntil, limitWords, repoMissing, codeKind } from './holds.ts';
-import { isLimitError } from '../adapters/limits.ts';
+import { heldUntil, limitWords, repoMissing, codeKind, loginHold, loginWords } from './holds.ts';
+import { isHoldError } from '../adapters/limits.ts';
 
 // What the engine knows that the store doesn't: runs in flight and their latest lines.
 export interface Live {
@@ -64,7 +64,8 @@ export class Views {
     const t = teammate(settings, item.teammate);
     const held = (id: string | null | undefined): string | null => {
       const until = heldUntil(this.hq, id);
-      return until && id ? limitWords(this.hq, id, until) : null;
+      if (until && id) return limitWords(this.hq, id, until);
+      return id && loginHold(this.hq, id) ? loginWords(this.hq, id) : null;
     };
     switch (item.state) {
       case 'new': case 'planning':
@@ -138,7 +139,7 @@ export class Views {
     }
     const merged = store.listEvents({ since, limit: 5000 }).filter(e => e.type === 'item.merged');
     const undone = store.listEvents({ since, limit: 5000 }).filter(e => e.type === 'item.undone');
-    const retries = merged.map(e => Math.max(0, store.listRuns({ item_id: e.item_id!, limit: 200 }).filter(r => (r.role === 'builder' || r.role === 'retry') && !isLimitError(r.error)).length - 1));
+    const retries = merged.map(e => Math.max(0, store.listRuns({ item_id: e.item_id!, limit: 200 }).filter(r => (r.role === 'builder' || r.role === 'retry') && !isHoldError(r.error)).length - 1));
     const decided = store.listDecisions({ limit: 5000 }).filter(d => d.answered_at && d.answered_at >= since && d.answered_via !== 'timer');
     const round = (n: number | null): number | null => (n === null ? null : Math.round(n * 10) / 10);
     return {
@@ -164,7 +165,7 @@ export class Views {
 
     const rows = new Map<string, RecordRow & { _cost: number[]; _min: number[] }>();
     for (const r of runs) {
-      if (isLimitError(r.error)) continue; // stopped by a usage limit: not a result of anyone's work
+      if (isHoldError(r.error)) continue; // stopped by a usage limit or a missing sign-in: not a result of anyone's work
       const item = itemOf(r.item_id);
       const kind = r.role === 'planner' || r.role === 'reviewer' ? r.role : item?.kind ?? 'change';
       const key = `${r.teammate}|${r.model_requested}|${kind}`;

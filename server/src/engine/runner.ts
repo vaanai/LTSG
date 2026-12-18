@@ -12,7 +12,7 @@ import type { Adapter, RunHandle, RunResult } from '../adapters/types.ts';
 import { getAdapter } from '../adapters/index.ts';
 import type { AdapterDeps } from '../adapters/index.ts';
 import { line } from './util.ts';
-import { isLimitError } from '../adapters/limits.ts';
+import { isLimitError, isLoginError } from '../adapters/limits.ts';
 import type { LimitHit } from '../adapters/limits.ts';
 
 const PROGRESS_EVERY_MS = 10_000;
@@ -51,6 +51,9 @@ export class Runner {
   private lines = new Map<number, string>();
   // Told when any run stops at a usage limit (planner, builder, reviewer alike).
   onLimit: ((t: TeammateConfig, hit: LimitHit, run: Run) => void) | null = null;
+  // Told when a run fails because its tool isn't signed in, and when one gets through again.
+  onLogin: ((t: TeammateConfig, message: string, run: Run) => void) | null = null;
+  onSignedIn: ((t: TeammateConfig) => void) | null = null;
 
   constructor(hq: Hq, deps: AdapterDeps) {
     this.hq = hq;
@@ -188,15 +191,22 @@ export class Runner {
       this.expireTokens(run.id);
       if (final.session_id && spec.role !== 'reviewer' && spec.role !== 'planner') store.updateItem(spec.item.id, { session_ref: final.session_id });
       const limited = isLimitError(result.error) && result.limit ? result.limit : null;
+      const signedOut = isLoginError(result.error) ? (result.login?.message ?? result.error!.slice(6).trim()) : null;
       bus.emit({
         type: 'run.finished', importance: 'info', actor: spec.teammate.id, project_id: spec.project.id, item_id: spec.item.id, run_id: run.id,
         summary: limited
           ? `${spec.teammate.name} hit a usage limit on #${spec.item.id} (${roleWords(spec.role)})`
+          : signedOut ? `${spec.teammate.name} couldn't start ${roleWords(spec.role)} #${spec.item.id}: not signed in on the box`
           : `${spec.teammate.name} finished ${roleWords(spec.role)} #${spec.item.id}: ${result.status}${result.error ? ` (${line(result.error, 120)})` : ''}`,
-        data: { role: spec.role, status: result.status, cost_usd: result.cost_usd, ...(limited ? { limit: true, resets_at: limited.resets_at } : {}) },
+        data: { role: spec.role, status: result.status, cost_usd: result.cost_usd, ...(limited ? { limit: true, resets_at: limited.resets_at } : {}), ...(signedOut ? { login: true } : {}) },
       });
       if (limited) {
         try { this.onLimit?.(spec.teammate, limited, final); } catch (err) { log('error', 'could not record a usage limit', err); }
+      }
+      if (signedOut) {
+        try { this.onLogin?.(spec.teammate, signedOut, final); } catch (err) { log('error', 'could not record a sign-in problem', err); }
+      } else if (result.status === 'succeeded' || result.status === 'unverified') {
+        try { this.onSignedIn?.(spec.teammate); } catch (err) { log('error', 'could not clear a sign-in hold', err); }
       }
       return { run: final, result: { ...result, handoff } };
     }).catch(err => {
