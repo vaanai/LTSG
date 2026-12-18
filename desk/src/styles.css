@@ -313,7 +313,10 @@ input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; accent-color:
 .empty.loading { padding: 2rem 0; text-align: center; }
 .empty-page { text-align: center; padding: 3rem 1rem; }
 .error-line { color: var(--red); background: var(--red-bg); padding: .5rem .75rem; border-radius: var(--radius-sm); margin: .5rem 0; }
-.panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); padding: 1.25rem; box-shadow: var(--shadow-lg); animation: rise .18s var(--ease); }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); padding: 1.25rem; box-shadow: var(--shadow-sm); }
+/* A panel floating over the page (help, confirm) lifts and eases in. */
+.overlay .panel { box-shadow: var(--shadow-lg); animation: rise .18s var(--ease); }
+.login-panel { box-shadow: var(--shadow); }
 
 /* ---------- banners ---------- */
 .banner { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; padding: .75rem 1rem; border-radius: var(--radius); margin-bottom: 1rem; }
