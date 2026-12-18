@@ -72,8 +72,12 @@ function onIssue(hq: Hq, engine: EngineApi, gh: GithubSettings, p: Obj, repo: st
   const body = String(issue.body ?? '').slice(0, 30_000);
   const text = `${title}\n\n${body}\n\n(GitHub issue ${repo}#${issue.number}: ${issue.html_url ?? ''})`.trim();
   // Text someone else wrote is marked as outside text, even if the owner labelled it.
+  // So is an issue a stranger opened with the label already on (an issue template
+  // can add it): GitHub says how the author relates to the repo.
   const author = issue.user?.login;
-  const outside = !!author && author !== p.sender?.login;
+  const trusted = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+  const stranger = typeof issue.author_association === 'string' && !trusted.includes(issue.author_association);
+  const outside = (!!author && author !== p.sender?.login) || stranger;
   const item = engine.ask(text, { source: 'owner', actor: 'github', project_id, outside_text: outside });
   hq.store.setKv(seenKey, String(item.id));
   return { ok: true, item_id: item.id };
