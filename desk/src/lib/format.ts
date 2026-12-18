@@ -15,7 +15,7 @@ export function until(iso: string | null | undefined, now = Date.now()): string 
   return dur(Math.max(0, (t - now) / 1000));
 }
 
-// 42 → "42s", 300 → "5m", 4000 → "1h06", 200000 → "2d"
+// 42 → "42s", 300 → "5m", 4000 → "1h 6m", 200000 → "2d 7h"
 export function dur(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '';
   const s = Math.round(seconds);
@@ -23,9 +23,41 @@ export function dur(seconds: number | null | undefined): string {
   const m = Math.floor(s / 60);
   if (m < 60) return `${m}m`;
   const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h${String(m % 60).padStart(2, '0')}`;
+  if (h < 24) return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
   const d = Math.floor(h / 24);
-  return `${d}d`;
+  return h % 24 && d < 3 ? `${d}d ${h % 24}h` : `${d}d`;
+}
+
+// When something happened, the way you'd say it: "just now", "2 min ago",
+// "today 3:40 PM", "yesterday 9:05 AM", "Mon 4:12 PM", "Dec 3, 4:12 PM".
+export function when(iso: string | null | undefined, now = Date.now()): string {
+  if (!iso) return '';
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return '';
+  const s = Math.max(0, (now - t) / 1000);
+  if (s < 45) return 'just now';
+  if (s < 60 * 60) return `${Math.max(1, Math.round(s / 60))} min ago`;
+  const d = new Date(t);
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const days = dayDiff(d, new Date(now));
+  if (days === 0) return `today ${time}`;
+  if (days === 1) return `yesterday ${time}`;
+  if (days > 1 && days < 7) return `${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+}
+
+// Calendar days between two moments, in local time (0 = same day).
+function dayDiff(a: Date, b: Date): number {
+  const da = new Date(a.getFullYear(), a.getMonth(), a.getDate()).getTime();
+  const db = new Date(b.getFullYear(), b.getMonth(), b.getDate()).getTime();
+  return Math.round((db - da) / 86_400_000);
+}
+
+// The full date and time, for a title (hover) next to a relative time.
+export function fullTime(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
 export function between(a: string | null | undefined, b: string | null | undefined): string {
@@ -43,10 +75,11 @@ export function clock(iso: string | null | undefined): string {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  const today = new Date();
-  const sameDay = d.toDateString() === today.toDateString();
   const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  return sameDay ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
+  const days = dayDiff(d, new Date());
+  if (days === 0) return time;
+  if (days === 1) return `yesterday ${time}`;
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
 }
 
 export const STATE_LABEL: Record<ItemState, string> = {

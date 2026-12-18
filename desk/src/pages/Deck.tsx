@@ -5,7 +5,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Link, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { Decision } from '../api/types';
-import { Empty, ErrorLine, Kbd, Loading, RiskTag } from '../components/bits';
+import { ErrorLine, Kbd, Loading, RiskTag } from '../components/bits';
+import { Logo } from '../components/Logo';
 import { DecisionCard, shorten, useAnswer } from '../components/DecisionCard';
 import { useLive } from '../live/store';
 import { hasModifier, isTyping } from '../lib/keys';
@@ -131,9 +132,11 @@ export function Deck() {
 
   if (!order.length) {
     return (
-      <div className="deck deck-empty">
-        <Empty>No decisions waiting. Nice.</Empty>
-        <Link className="btn" to="/">Back to Home</Link>
+      <div className="deck deck-empty calm">
+        <Logo size={56} title="" />
+        <p className="calm-line">Nothing to decide right now.</p>
+        <p className="calm-sub">The team brings you the next one when it matters.</p>
+        <p><Link className="btn" to="/">Back to Home</Link></p>
       </div>
     );
   }

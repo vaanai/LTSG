@@ -8,7 +8,7 @@ import { Empty, ErrorLine, Loading, Section } from '../components/bits';
 import { useEvents } from '../live/store';
 import { useDebounced } from '../lib/debounce';
 import { isProgress } from '../lib/events';
-import { ago, money, pct } from '../lib/format';
+import { money, pct, when } from '../lib/format';
 
 export function Team() {
   const [team, setTeam] = useState<TeamView | null>(null);
@@ -50,7 +50,7 @@ export function Team() {
             {team.lessons.map(n => (
               <li key={n.id}>
                 <p>{n.body}</p>
-                <span className="muted small">{n.author}{n.project_id ? ` · ${n.project_id}` : ''}{n.item_id ? <> · <Link to={`/items/${n.item_id}`}>#{n.item_id}</Link></> : null} · {ago(n.created_at)} ago</span>
+                <span className="muted small">{n.author}{n.project_id ? ` · ${n.project_id}` : ''}{n.item_id ? <> · <Link to={`/items/${n.item_id}`}>#{n.item_id}</Link></> : null} · {when(n.created_at)}</span>
               </li>
             ))}
           </ul>

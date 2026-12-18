@@ -6,12 +6,15 @@ import { api, errorText } from '../api/client';
 import { Loading, Section } from '../components/bits';
 import { useLive } from '../live/store';
 import { appHref } from '../lib/href';
+import { getTheme, setTheme, type Theme } from '../lib/theme';
 import { useUi } from '../lib/ui';
 
 export function Settings() {
   const { settings, board, refreshBoard } = useLive();
   const { toast } = useUi();
   const [confirmRestart, setConfirmRestart] = useState(false);
+  const [theme, setThemeState] = useState<Theme>(getTheme);
+  const pickTheme = (t: Theme) => { setTheme(t); setThemeState(t); };
 
   const control = async (action: 'pause' | 'resume' | 'quiet' | 'normal' | 'restart') => {
     try {
@@ -48,6 +51,17 @@ export function Settings() {
         </div>
         <p className="row"><button className="btn btn-quiet btn-small" onClick={async () => { try { await api.logout(); } finally { location.assign(appHref('/login')); } }}>Sign out of the desk</button></p>
         <p className="muted small">Pause stops anything new from starting; runs already going finish. Quiet has Grok Bot hold anything non-urgent.</p>
+      </Section>
+
+      <Section title="Look">
+        <div className="seg theme-seg" role="radiogroup" aria-label="Theme">
+          {(['system', 'light', 'dark'] as const).map(t => (
+            <button key={t} role="radio" aria-checked={theme === t} className={theme === t ? 'on' : ''} onClick={() => pickTheme(t)}>
+              {t === 'system' ? 'Match the device' : t === 'light' ? 'Light' : 'Dark'}
+            </button>
+          ))}
+        </div>
+        <p className="muted small">Kept on this device only.</p>
       </Section>
 
       <Section title="Secrets" right={<span className="muted small">values are never shown</span>}>

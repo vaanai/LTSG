@@ -11,7 +11,7 @@ import { DecisionCard, kindLabel, shorten } from '../components/DecisionCard';
 import { ItemChip } from '../components/ItemChip';
 import { Logo } from '../components/Logo';
 import { useLive } from '../live/store';
-import { ago, dur, money, pct, plural } from '../lib/format';
+import { ago, dur, money, pct, plural, when } from '../lib/format';
 import { CMD_K } from '../lib/keys';
 import { useRowKeys } from '../lib/rows';
 import { useNow } from '../lib/useNow';
@@ -163,7 +163,7 @@ function SinceBanner() {
   return (
     <section className="since" aria-label="Since you left">
       <div className="row">
-        <h2>Since you left <span className="muted small">{ago(view.since)} ago</span></h2>
+        <h2>Since you left <span className="muted small">{when(view.since)}</span></h2>
         <Link className="btn btn-small btn-quiet push" to="/since">Everything</Link>
         <button className="btn btn-small" onClick={close}>Got it</button>
       </div>
@@ -171,7 +171,7 @@ function SinceBanner() {
         <ul>{view.lines.map((l, i) => <li key={i}>{l}</li>)}</ul>
       )}
       {view.alarms.length > 0 && (
-        <ul className="alarms">{view.alarms.map(a => <li key={a.id}><b>Alarm:</b> {a.summary} <span className="muted">{ago(a.ts)} ago</span></li>)}</ul>
+        <ul className="alarms">{view.alarms.map(a => <li key={a.id}><b>Alarm:</b> {a.summary} <span className="muted">{when(a.ts)}</span></li>)}</ul>
       )}
       {view.done.length > 0 && (
         <p className="small">
@@ -328,7 +328,7 @@ function DoneToday({ items, now }: { items: ItemSummary[]; now: number }) {
           {items.map(i => (
             <li key={i.id}>
               <Link to={`/items/${i.id}`} data-row><span className="muted">#{i.id}</span> {i.title}</Link>
-              <span className="muted small"> {i.project_name}{i.state === 'undone' ? ' · undone' : i.merge_sha ? ' · merged' : ''} · {ago(i.updated_at, now)}</span>
+              <span className="muted small"> {i.project_name}{i.state === 'undone' ? ' · undone' : i.merge_sha ? ' · merged' : ''} · {when(i.updated_at, now)}</span>
               {i.result && <p className="small muted">{shorten(i.result, 140)}</p>}
             </li>
           ))}

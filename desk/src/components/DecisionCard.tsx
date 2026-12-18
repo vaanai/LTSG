@@ -6,7 +6,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { Decision } from '../api/types';
 import { useLive } from '../live/store';
-import { ago, until } from '../lib/format';
+import { fullTime, until, when } from '../lib/format';
 import { useNow } from '../lib/useNow';
 import { focusNeighbourRow } from '../lib/rows';
 import { useUi } from '../lib/ui';
@@ -45,12 +45,12 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
   const now = useNow(10_000);
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);  // the answer on its way
 
   const act = async (key: string) => {
-    setBusy(true);
+    setBusy(key);
     const ok = await answer(d, key, note.trim() || undefined);
-    if (!ok) setBusy(false);
+    if (!ok) setBusy(null);
   };
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
@@ -80,7 +80,7 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
         {projectName && <span className="muted">{projectName}</span>}
         <span className="muted">{kindLabel(d.kind)}</span>
         {d.asked_by && d.asked_by !== 'box' && <span className="muted">asked by {d.asked_by}</span>}
-        <span className="muted push">{ago(d.created_at, now)}</span>
+        <time className="muted push" dateTime={d.created_at} title={fullTime(d.created_at)}>{when(d.created_at, now)}</time>
       </div>
       <h3 className="decision-q">{d.question}</h3>
       {d.facts && <p className="decision-facts">{d.facts}</p>}
@@ -91,7 +91,8 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
             <button
               key={o.key}
               className={`btn ${isDef ? 'btn-primary' : ''}`}
-              disabled={busy}
+              disabled={!!busy}
+              aria-busy={busy === o.key || undefined}
               onClick={() => act(o.key)}
               title={o.effect || undefined}
             >

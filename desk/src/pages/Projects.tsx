@@ -9,7 +9,7 @@ import { ItemChip } from '../components/ItemChip';
 import { useEvents, useLive } from '../live/store';
 import { useDebounced } from '../lib/debounce';
 import { isProgress, progressLine } from '../lib/events';
-import { ago } from '../lib/format';
+import { when } from '../lib/format';
 import { useNow } from '../lib/useNow';
 import { useUi } from '../lib/ui';
 
@@ -174,7 +174,7 @@ export function ProjectDetail() {
             <Section title="Finished" count={closed.length}>
               <ul className="done-list">
                 {closed.slice(0, 40).map(i => (
-                  <li key={i.id}><Link to={`/items/${i.id}`}><span className="muted">#{i.id}</span> {i.title}</Link> <span className="muted small">{i.state} · {ago(i.updated_at, now)}</span></li>
+                  <li key={i.id}><Link to={`/items/${i.id}`}><span className="muted">#{i.id}</span> {i.title}</Link> <span className="muted small">{i.state} · {when(i.updated_at, now)}</span></li>
                 ))}
               </ul>
             </Section>
@@ -184,7 +184,7 @@ export function ProjectDetail() {
           <ProjectSwitches project={project} onSaved={refreshProjects} />
           <ChecksSetting project={project} onSaved={refreshProjects} />
           <RepoSetting project={project} onSaved={refreshProjects} />
-          <p className="muted small">Updated {ago(project.updated_at, now)} ago</p>
+          <p className="muted small">Updated {when(project.updated_at, now)}</p>
         </aside>
       </div>
     </div>

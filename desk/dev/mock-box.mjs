@@ -122,57 +122,57 @@ export function createMockBox(opts = {}) {
   }
 
   const DIFF_42 = `diff --git a/desk/src/pages/Deck.tsx b/desk/src/pages/Deck.tsx
-  index 3b1c2a1..8f9e0d2 100644
-  --- a/desk/src/pages/Deck.tsx
-  +++ b/desk/src/pages/Deck.tsx
-  @@ -12,9 +12,24 @@ export function Deck() {
-     const [index, setIndex] = useState(0);
-  -  // TODO: keyboard
-  +  useEffect(() => {
-  +    const onKey = (e: KeyboardEvent) => {
-  +      if (isTyping(e)) return;
-  +      if (e.key === 'y') answerDefault();
-  +      if (e.key === 'n') skip();
-  +      if (e.key === 'j') move(1);
-  +      if (e.key === 'k') move(-1);
-  +    };
-  +    window.addEventListener('keydown', onKey);
-  +    return () => window.removeEventListener('keydown', onKey);
-  +  }, [answerDefault, skip, move]);
-  +
-     return (
-       <div className="deck">
-  -      <Card d={cards[index]} />
-  +      <Card d={cards[index]} big />
-  +      <p className="hint">y default · n not now · j/k move</p>
-       </div>
-     );
-   }
-  diff --git a/desk/src/lib/keys.ts b/desk/src/lib/keys.ts
-  new file mode 100644
-  index 0000000..a1b2c3d
-  --- /dev/null
-  +++ b/desk/src/lib/keys.ts
-  @@ -0,0 +1,7 @@
-  +export function isTyping(e: KeyboardEvent): boolean {
-  +  const t = e.target as HTMLElement | null;
-  +  if (!t) return false;
-  +  if (t.isContentEditable) return true;
-  +  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName);
-  +}
-  +
-  diff --git a/desk/src/styles.css b/desk/src/styles.css
-  index 11aa22b..33cc44d 100644
-  --- a/desk/src/styles.css
-  +++ b/desk/src/styles.css
-  @@ -40,3 +40,6 @@
-   .deck { max-width: 760px; }
-  -.hint { color: grey; }
-  +.hint { color: var(--muted); font-size: .85rem; }
-  +@media (max-width: 860px) {
-  +  .hint { display: none; }
-  +}
-  `;
+index 3b1c2a1..8f9e0d2 100644
+--- a/desk/src/pages/Deck.tsx
++++ b/desk/src/pages/Deck.tsx
+@@ -12,9 +12,24 @@ export function Deck() {
+   const [index, setIndex] = useState(0);
+-  // TODO: keyboard
++  useEffect(() => {
++    const onKey = (e: KeyboardEvent) => {
++      if (isTyping(e)) return;
++      if (e.key === 'y') answerDefault();
++      if (e.key === 'n') skip();
++      if (e.key === 'j') move(1);
++      if (e.key === 'k') move(-1);
++    };
++    window.addEventListener('keydown', onKey);
++    return () => window.removeEventListener('keydown', onKey);
++  }, [answerDefault, skip, move]);
++
+   return (
+     <div className="deck">
+-      <Card d={cards[index]} />
++      <Card d={cards[index]} big />
++      <p className="hint">y default · n not now · j/k move</p>
+     </div>
+   );
+ }
+diff --git a/desk/src/lib/keys.ts b/desk/src/lib/keys.ts
+new file mode 100644
+index 0000000..a1b2c3d
+--- /dev/null
++++ b/desk/src/lib/keys.ts
+@@ -0,0 +1,7 @@
++export function isTyping(e: KeyboardEvent): boolean {
++  const t = e.target as HTMLElement | null;
++  if (!t) return false;
++  if (t.isContentEditable) return true;
++  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName);
++}
++
+diff --git a/desk/src/styles.css b/desk/src/styles.css
+index 11aa22b..33cc44d 100644
+--- a/desk/src/styles.css
++++ b/desk/src/styles.css
+@@ -40,3 +40,6 @@
+ .deck { max-width: 760px; }
+-.hint { color: grey; }
++.hint { color: var(--muted); font-size: .85rem; }
++@media (max-width: 860px) {
++  .hint { display: none; }
++}
+`;
 
   function bigDiff() {
     const out = [];

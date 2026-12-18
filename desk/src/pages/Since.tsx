@@ -9,7 +9,7 @@ import { Empty, ErrorLine, Loading, Section } from '../components/bits';
 import { DecisionCard, shorten } from '../components/DecisionCard';
 import { useEvents, useLive } from '../live/store';
 import { useDebounced } from '../lib/debounce';
-import { ago, clock, plural } from '../lib/format';
+import { clock, dur, plural, when } from '../lib/format';
 import { useNow } from '../lib/useNow';
 import { useUi } from '../lib/ui';
 
@@ -51,7 +51,7 @@ export function Since() {
     <div className="since-page">
       <div className="row">
         <h1>Since you left</h1>
-        {view && <span className="muted">{ago(view.since, now)} · from {clock(view.since)}</span>}
+        {view && <span className="muted">{dur((now - Date.parse(view.since)) / 1000)} · since {when(view.since, now)}</span>}
       </div>
       <div className="seg since-window" role="group" aria-label="How far back">
         {WINDOWS.map(w => (
@@ -126,7 +126,7 @@ function DoneList({ items, onChanged, now }: { items: ItemSummary[]; onChanged: 
             <li key={i.id} className="done-row">
               <div className="row">
                 <Link to={`/items/${i.id}`}><span className="muted">#{i.id}</span> {i.title}</Link>
-                <span className="muted small">{i.project_name}{i.state === 'undone' ? ' · undone' : i.merge_sha ? ' · merged' : ''} · {ago(i.updated_at, now)} ago</span>
+                <span className="muted small">{i.project_name}{i.state === 'undone' ? ' · undone' : i.merge_sha ? ' · merged' : ''} · {when(i.updated_at, now)}</span>
                 {i.state === 'done' && i.merge_sha && <button className="btn btn-small btn-quiet push" onClick={() => undo(i)}>Undo</button>}
               </div>
               {i.result && <p className="small muted">{shorten(i.result, 220)}</p>}

@@ -28,6 +28,18 @@ const QUICK: Quick[] = [
 
 const HINTS = ['pause everything', 'resume', 'quiet', 'normal', 'since I left'];
 
+// What an empty bar suggests: one of each kind of thing the planner takes.
+// A tap fills the box (never sends), so it can be edited first.
+function examples(projectNames: string[]): { kind: string; text: string }[] {
+  const [a = 'the app', b = a] = projectNames;
+  return [
+    { kind: 'change', text: `In ${a}, make the empty states calmer and say what to do next` },
+    { kind: 'question', text: `What changed in ${b} since yesterday, and is anything stuck?` },
+    { kind: 'research', text: 'Research the three best ways to get 12 Play testers this week' },
+    { kind: 'fix', text: `Find why ${b}'s tests got slower and fix it` },
+  ];
+}
+
 export function CommandBar() {
   const { commandOpen, closeCommand, commandPrefill, toast } = useUi();
   const { projects, refreshBoard } = useLive();
@@ -130,10 +142,20 @@ export function CommandBar() {
               </select>
             </label>
             <span className="muted small push">{quick ? <>↵ {quick.label}</> : <>↵ send · ⇧↵ new line · esc close</>}</span>
-            <button className="btn btn-primary" disabled={busy || !text.trim()}>{quick ? quick.label.split(' (')[0] : 'Send'}</button>
+            <button className="btn btn-primary" disabled={busy || !text.trim()} aria-busy={busy || undefined}>{busy ? 'Sending' : quick ? quick.label.split(' (')[0] : 'Send'}</button>
           </div>
         </form>
         {error && <p className="error-line" role="alert">{error}</p>}
+        {!text && !followId && (
+          <div className="command-examples" aria-label="Examples">
+            <p className="label">Try</p>
+            {examples(projects.map(p => p.name.replace(/\s*\(.*\)$/, ''))).map(x => (
+              <button key={x.text} type="button" className="example" onClick={() => { setText(x.text); inputRef.current?.focus(); }}>
+                <span className="example-kind">{x.kind}</span><span>{x.text}</span>
+              </button>
+            ))}
+          </div>
+        )}
         {!text && !followId && (
           <div className="command-hints">
             <span className="muted small">Also works here:</span>

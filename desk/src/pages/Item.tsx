@@ -11,7 +11,7 @@ import { DiffView } from '../components/DiffView';
 import { ItemChip, Waiting } from '../components/ItemChip';
 import { useEvents, useLive } from '../live/store';
 import { isProgress, progressLine } from '../lib/events';
-import { ago, between, clock, isLimitError, limitText, isLoginError, loginText, money } from '../lib/format';
+import { ago, between, clock, isLimitError, limitText, isLoginError, loginText, money, when } from '../lib/format';
 import { hasModifier, isTyping } from '../lib/keys';
 import { useNow } from '../lib/useNow';
 import { useUi } from '../lib/ui';
@@ -496,7 +496,7 @@ function RunCard({ run, now }: { run: Run; now: number }) {
           : <span className={`status status-${run.status}`}>{run.status}</span>}
         <span className="muted small push">
           {money(run.cost_usd)} · {run.turns ?? '—'} turns · {running ? `${between(run.started_at, null)} so far` : between(run.started_at, run.ended_at)}
-          {running && run.last_output_at && <> · last output {ago(run.last_output_at, now)} ago</>}
+          {running && run.last_output_at && <> · last output {when(run.last_output_at, now)}</>}
         </span>
       </div>
       <p className="ran-as">

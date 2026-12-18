@@ -7,7 +7,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { Handoff, HqEvent, ItemDetail, ItemSummary, Run } from '../api/types';
 import { isProgress, progressLine } from '../lib/events';
-import { ago, clock, dur, isLimitWait, isLoginWait, stateTone } from '../lib/format';
+import { ago, clock, dur, isLimitWait, isLoginWait, stateTone, when } from '../lib/format';
 import { useEvents } from '../live/store';
 import { useUi } from '../lib/ui';
 import { StatePill, WhoTag } from './bits';
@@ -133,7 +133,7 @@ function Peek({ item, now, onClose }: { item: ItemSummary; now: number; onClose:
             <p className="peek-did">{shorten(ho.h.did || '—', 220)}</p>
             {ho.h.unsure && <p className="peek-unsure">Unsure: {shorten(ho.h.unsure, 160)}</p>}
             {ho.h.next && <p className="muted">Next: {shorten(ho.h.next, 140)}</p>}
-            <p className="muted">{ho.run.teammate} · run #{ho.run.id}{ho.run.ended_at ? ` · ${ago(ho.run.ended_at, now)} ago` : ''}</p>
+            <p className="muted">{ho.run.teammate} · run #{ho.run.id}{ho.run.ended_at ? ` · ${when(ho.run.ended_at, now)}` : ''}</p>
           </div>
         ) : <span className="muted small">None yet.</span>}
       </div>
