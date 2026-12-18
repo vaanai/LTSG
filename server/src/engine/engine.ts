@@ -18,8 +18,11 @@ import type { RunResult } from '../adapters/types.ts';
 import { isLimitError, isLoginError, isHoldError, clockWords } from '../adapters/limits.ts';
 import type { LimitHit } from '../adapters/limits.ts';
 import type { TeammateConfig, Settings } from '../config.ts';
-import { heldUntil, limitOwner, repoMissing, codeKind, loginHold, loginAdvice } from './holds.ts';
-import type { LoginHold } from './holds.ts';
+import { heldUntil, limitOwner, repoMissing, codeKind, loginHold, loginAdvice, runnerHold, runnerHoldFor } from './holds.ts';
+import type { LoginHold, RunnerHold } from './holds.ts';
+import { runAsFor, runnerBin, runnerInUse, checkRunner, gidOf, shareWorktree, shareDir, shareParents, sudoRefusal, resolveBin } from '../adapters/runas.ts';
+import type { RunAs } from '../adapters/runas.ts';
+import { userInfo } from 'node:os';
 import type { AdapterDeps } from '../adapters/index.ts';
 import { requestRestart } from '../lifecycle.ts';
 import { rememberPush } from './pushes.ts';
@@ -85,6 +88,7 @@ export class Engine implements EngineApi {
   private limitTimers = new Map<string, NodeJS.Timeout>();
   private merging = new Set<number>();           // items with a merge in flight
   private undoing = new Set<number>();           // items with an undo in flight
+  private runnerChecking = new Set<string>();    // runner users whose self-check is under way
   private unsubscribe: (() => void) | null = null;
   ops: TeamOps;
 
@@ -94,7 +98,11 @@ export class Engine implements EngineApi {
     this.runner = new Runner(hq, { secrets: hq.secrets, ...opts.adapters });
     this.views = new Views(hq, { activeRuns: () => this.runner.activeRuns(), latestLine: id => this.runner.latestLine(id) });
     this.runner.onLimit = (t, hit) => this.noteLimit(t, hit);
-    this.runner.onLogin = (t, message) => this.noteLogin(t, message);
+    this.runner.onLogin = (t, message) => {
+      const r = runAsFor(this.hq.settings, t);
+      if (r && sudoRefusal(message)) this.noteRunner(r, message);
+      else this.noteLogin(t, message);
+    };
     this.runner.onSignedIn = t => this.clearLogin(t, 'signed_in');
     this.ops = this.makeOps();
   }
@@ -110,6 +118,8 @@ export class Engine implements EngineApi {
     this.timer.unref();
     for (const d of this.hq.store.listDecisions({ status: 'open', limit: 1000 })) this.armCardTimer(d);
     for (const t of this.hq.settings.teammates) { const until = heldUntil(this.hq, t.id); if (until) this.armLimitTimer(t.id, until); }
+    // Teammates that run as another user wait until the box knows it can start them that way.
+    this.checkRunners();
     this.tick();
   }
 
@@ -161,6 +171,7 @@ export class Engine implements EngineApi {
       ['cards', () => this.expireCards()],
       ['limits', () => this.clearLimits()],
       ['repos', () => this.checkRepos()],
+      ['runner', () => this.recheckRunners()],
       ['heartbeat', () => this.heartbeat()],
       ['waiting', () => this.waitingLong()],
       ['rescue', () => this.rescue()],
@@ -341,6 +352,8 @@ export class Engine implements EngineApi {
     if (plannerT && startable(plannerT) && plannerT.adapter !== 'mock' && heldUntil(this.hq, plannerT.id)) return;
     // The planner isn't signed in: the item waits as new, except the one let through to check again.
     if (plannerT && startable(plannerT) && plannerT.adapter !== 'mock' && loginHold(this.hq, plannerT.id) && !this.takeLoginProbe(plannerT)) return;
+    // The box can't start the planner as its runner user yet: the item waits as new.
+    if (plannerT && startable(plannerT) && plannerT.adapter !== 'mock' && this.runnerWaits(plannerT)) return;
     let item = store.getItem(itemId);
     if (!item || item.state !== 'new') return;
     this.planning.add(itemId);
@@ -361,7 +374,8 @@ export class Engine implements EngineApi {
           const { done } = this.runner.start({
             item, project, teammate: t, role: 'planner', model: cfg.model, effort: cfg.effort, prompt,
             system: `${loadPrompt('company', this.opts.promptsDir)}\n\n${loadPrompt('planner', this.opts.promptsDir)}`,
-            cwd: project.repo_path && existsSync(project.repo_path) ? project.repo_path : settings.data_dir, teamTools: true,
+            // (Through a runner, no folder means a scratch folder: the runner can't read the box's own.)
+            cwd: project.repo_path && existsSync(project.repo_path) ? project.repo_path : runAsFor(settings, t) ? null : settings.data_dir, teamTools: true,
           });
           const { run, result } = await done;
           if (isHoldError(result.error) && !this.stopping) {
@@ -522,6 +536,7 @@ export class Engine implements EngineApi {
       const t = teammate(settings, next?.teammate ?? item.teammate) ?? firstBuilder(settings);
       if (!t || !t.enabled || t.adapter === 'pull') continue; // pull teammates claim their own work
       if (heldUntil(this.hq, t.id)) continue; // at its usage limit: waits for the reset, never a weaker stand-in
+      if (this.runnerWaits(t)) continue; // the box can't start it as its runner user yet: waits, never runs as the box instead
       const busy = this.workRunsActive().filter(r => r.teammate === t.id).length + [...this.starting].filter(id => store.getItem(id)?.teammate === t.id).length;
       if (busy >= t.max_parallel) continue;
       // Not signed in: its work waits, but one item goes through every so often to check again.
@@ -560,16 +575,20 @@ export class Engine implements EngineApi {
         const branch = item.branch ?? await git.freeBranch(project.repo_path!, git.branchFor(item.id, item.title));
         const out = await git.ensureWorktree(project.repo_path!, this.worktreeBase(item), project.default_branch, { branch });
         if (!out.ok) throw new Error(`could not make a worktree: ${out.stderr.trim()}`);
+        this.shareForRunner(project.repo_path!, out.path);
         item = this.set(itemId, { branch, worktree: out.path });
       }
       cwd = item.worktree;
     } else if (git.isRepo(project.repo_path)) {
       const wt = `${this.worktreeBase(item)}-read`;
       const out = await git.ensureWorktree(project.repo_path!, wt, project.default_branch, { detach: true });
+      if (out.ok) this.shareForRunner(project.repo_path!, out.path);
       cwd = out.ok ? out.path : project.repo_path;
     } else {
       cwd = join(settings.data_dir, 'scratch', String(item.id));
       mkdirSync(cwd, { recursive: true });
+      const r = runnerInUse(settings);
+      if (r) shareDir(cwd, gidOf(r.group));
     }
 
     const last = this.lastWorkRun(itemId);
@@ -627,6 +646,7 @@ export class Engine implements EngineApi {
       const out = await git.ensureWorktree(project.repo_path!, `${this.worktreeBase(item)}-a${k + 1}`, project.default_branch, { branch });
       if (!out.ok) { this.boxProblem(item, `making attempt ${k + 1}'s worktree`, out.stderr); continue; }
       const wt = out.path;
+      this.shareForRunner(project.repo_path!, wt);
       const adapter = this.runner.adapterFor(t);
       if (!adapter) continue;
       const prompt = contextPack({
@@ -1117,7 +1137,7 @@ export class Engine implements EngineApi {
       const until = heldUntil(this.hq, teammateId);
       if (!until) {
         const t = teammate(this.hq.settings, teammateId);
-        if (!t || !loginHold(this.hq, teammateId) || this.takeLoginProbe(t)) return true;
+        if (!t || ((!loginHold(this.hq, teammateId) || this.takeLoginProbe(t)) && !this.runnerWaits(t))) return true;
       }
       const ms = until ? Math.min(Math.max(50, Date.parse(until) - Date.now() + 100), 30_000) : 30_000;
       await new Promise<void>(r => { const t = setTimeout(r, ms); t.unref(); });
@@ -1126,8 +1146,12 @@ export class Engine implements EngineApi {
 
   // ================= not signed in =================
 
+  // Teammates on the same login: same tool, same config, and the same user it runs as
+  // (a runner's Claude has its own ~/.claude, so its sign-in is its own).
   private loginGroup(t: TeammateConfig): TeammateConfig[] {
-    return this.hq.settings.teammates.filter(x => x.id === t.id || sameAccount(x, t));
+    const { settings } = this.hq;
+    const user = (x: TeammateConfig): string => runAsFor(settings, x)?.user ?? '';
+    return settings.teammates.filter(x => x.id === t.id || (sameAccount(x, t) && user(x) === user(t)));
   }
 
   private recheckMs(): number { return this.opts.loginRecheckMs ?? LOGIN_RECHECK_MS; }
@@ -1151,7 +1175,7 @@ export class Engine implements EngineApi {
       .filter(i => (i.state === 'new' ? ids.has(settings.planner.teammate) : !!i.teammate && ids.has(i.teammate))).length;
     this.hq.bus.emit({
       type: 'login.needed', importance: 'alarm', actor: 'box',
-      summary: `${loginAdvice(t, t.id)}${waiting ? ` ${waiting} item${waiting === 1 ? '' : 's'} wait${waiting === 1 ? 's' : ''} for it.` : ''}`,
+      summary: `${loginAdvice(t, t.id, runAsFor(settings, t)?.user)}${waiting ? ` ${waiting} item${waiting === 1 ? '' : 's'} wait${waiting === 1 ? 's' : ''} for it.` : ''}`,
       data: { teammates: [...ids], items: waiting, message, recheck_minutes: Math.round(this.recheckMs() / 60_000) },
     });
   }
@@ -1202,10 +1226,102 @@ export class Engine implements EngineApi {
   // The item goes back in the queue as it was: same teammate, same model, warm when it can be.
   private waitForLogin(item: Item, run: Run): void {
     const t = teammate(this.hq.settings, run.teammate);
-    if (t && !loginHold(this.hq, t.id)) this.noteLogin(t, run.error?.replace(/^login:\s*/, '') ?? 'not signed in');
+    const message = run.error?.replace(/^login:\s*/, '') ?? 'not signed in';
+    const r = t ? runAsFor(this.hq.settings, t) : null;
+    const sudo = !!r && !!sudoRefusal(message);
+    if (t && sudo) { if (!runnerHold(this.hq, t.id)) this.noteRunner(r!, message); }
+    else if (t && !loginHold(this.hq, t.id)) this.noteLogin(t, message);
     this.setNext(item.id, { kind: 'login', body: '', warm: !!run.session_id, role: run.role === 'retry' ? 'retry' : 'builder', teammate: run.teammate });
     const it = this.set(item.id, { state: 'queued', teammate: run.teammate });
-    this.emit(it, 'item.waiting_login', `#${item.id} waits until ${limitOwner(t, run.teammate)} is signed in on the box`, 'info', {}, 'box', run.id);
+    this.emit(it, 'item.waiting_login', sudo
+      ? `#${item.id} waits until the box can start ${t?.name ?? run.teammate} as ${r!.user}`
+      : `#${item.id} waits until ${limitOwner(t, run.teammate)} is signed in on the box`, 'info', {}, 'box', run.id);
+    this.kick();
+  }
+
+  // ================= teammates as another user =================
+
+  // Does this teammate's work wait because the box can't (yet) start it as its runner user?
+  private runnerWaits(t: TeammateConfig): boolean {
+    const r = runAsFor(this.hq.settings, t);
+    return !!r && (this.runnerChecking.has(r.user) || !!runnerHoldFor(this.hq, r.user));
+  }
+
+  // The worktree (and its corner of the repo's git folder) shared with the runner's group.
+  private shareForRunner(repo: string, wt: string): void {
+    const r = runnerInUse(this.hq.settings);
+    if (!r) return;
+    const gid = gidOf(r.group);
+    try {
+      shareParents(this.hq.settings.data_dir, wt, gid);
+      shareWorktree(repo, wt, gid);
+    } catch (err) { log('warn', `could not share ${wt} with ${r.user}`, err); }
+  }
+
+  // Each runner user (usually one) with what its teammates start.
+  private runnerUsers(): Map<string, { r: RunAs; bins: string[]; teammates: TeammateConfig[] }> {
+    const out = new Map<string, { r: RunAs; bins: string[]; teammates: TeammateConfig[] }>();
+    for (const t of this.hq.settings.teammates) {
+      if (!t.enabled) continue;
+      const r = runAsFor(this.hq.settings, t);
+      if (!r) continue;
+      const cur = out.get(r.user) ?? { r, bins: [], teammates: [] };
+      cur.bins.push(runnerBin(t));
+      cur.teammates.push(t);
+      out.set(r.user, cur);
+    }
+    return out;
+  }
+
+  // Can the box start each runner user's teammates? Their work waits while it checks, and
+  // after a failed check until a later one passes (every 15 minutes, or on Resume).
+  private checkRunners(): void {
+    for (const [user, u] of this.runnerUsers()) {
+      if (this.runnerChecking.has(user)) continue;
+      this.runnerChecking.add(user);
+      void checkRunner(u.r, u.bins, this.hq.settings.data_dir)
+        .then(res => { if (res.ok) this.clearRunner(user); else this.noteRunner(u.r, res.message); })
+        .catch(err => this.noteRunner(u.r, err instanceof Error ? err.message : String(err)))
+        .finally(() => { this.runnerChecking.delete(user); this.kick(); });
+    }
+  }
+
+  private recheckRunners(): void {
+    for (const user of this.runnerUsers().keys()) {
+      const h = runnerHoldFor(this.hq, user);
+      if (h && Date.parse(h.recheck_at) <= Date.now()) { this.checkRunners(); return; }
+    }
+  }
+
+  // The box can't start teammates as `r.user`: their work waits (never runs as the box
+  // instead), and he hears it once, calmly, with the line sudo needs.
+  private noteRunner(r: RunAs, message: string): void {
+    const { store } = this.hq;
+    const cur = runnerHoldFor(this.hq, r.user);
+    const h: RunnerHold = { since: cur?.since ?? new Date().toISOString(), recheck_at: new Date(Date.now() + this.recheckMs()).toISOString(), message };
+    store.setKv(`runner:${r.user}`, JSON.stringify(h));
+    if (cur) return;
+    const u = this.runnerUsers().get(r.user);
+    const names = u?.teammates.map(t => t.name) ?? [];
+    const ids = new Set(u?.teammates.map(t => t.id) ?? []);
+    const waiting = store.listItems({ states: ['new', 'queued'], limit: 5000 })
+      .filter(i => (i.state === 'new' ? ids.has(this.hq.settings.planner.teammate) : !!i.teammate && ids.has(i.teammate))).length;
+    let me = 'hq';
+    try { me = userInfo().username; } catch { /* keep hq */ }
+    const bins = [...new Set((u?.bins ?? []).map(b => resolveBin(b)))].map(b => (b.startsWith('/') ? b : `<path to ${b}>`));
+    const line = `${me} ALL=(${r.user}) NOPASSWD:SETENV: ${[...bins, r.pkill].join(', ')}`;
+    const mins = Math.max(1, Math.round(this.recheckMs() / 60_000));
+    this.hq.bus.emit({
+      type: 'runner.unavailable', importance: 'alarm', actor: 'box',
+      summary: `The box can't start ${names.join(' and ') || 'teammates'} as ${r.user} yet, so ${waiting ? `${waiting} item${waiting === 1 ? '' : 's'} wait${waiting === 1 ? 's' : ''}` : 'their work waits'}; nothing runs as the box instead. Why: ${message}. It needs this line in /etc/sudoers.d/${r.user} (deploy/install.sh --runner writes it): ${line}. Then press Resume, or wait for the next check (every ${mins} minute${mins === 1 ? '' : 's'}).`,
+      data: { user: r.user, teammates: [...ids], items: waiting, message, sudoers: line },
+    });
+  }
+
+  private clearRunner(user: string): void {
+    if (!runnerHoldFor(this.hq, user)) return;
+    this.hq.store.setKv(`runner:${user}`, '');
+    this.hq.bus.emit({ type: 'runner.ok', importance: 'info', actor: 'box', summary: `Teammates start as ${user} again; their work picks up`, data: { user } });
     this.kick();
   }
 
@@ -1558,7 +1674,7 @@ export class Engine implements EngineApi {
     const say = (type: string, summary: string, importance: Importance = 'notable'): void => { this.hq.bus.emit({ type, summary, importance, actor: via }); };
     switch (action) {
       case 'pause': store.setKv('paused', '1'); say('box.paused', 'Paused: nothing new starts until you resume'); break;
-      case 'resume': store.setKv('paused', '0'); say('box.resumed', 'Resumed'); this.clearAllLogins('owner'); this.tick(); break;
+      case 'resume': store.setKv('paused', '0'); say('box.resumed', 'Resumed'); this.clearAllLogins('owner'); this.checkRunners(); this.tick(); break;
       case 'quiet': store.setKv('quiet', '1'); say('box.quiet', 'Quiet mode: only alarms and cards reach you', 'info'); break;
       case 'normal': store.setKv('quiet', '0'); say('box.normal', 'Back to normal updates', 'info'); break;
       case 'restart': say('box.restarting', 'Restarting the box', 'notable'); requestRestart(`restart asked for by ${via}`); break;

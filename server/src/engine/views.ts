@@ -6,7 +6,7 @@ import { ownerPresent } from './hq.ts';
 import type { Item, Run, Decision, HqEvent } from '../types.ts';
 import type { ItemSummary, Board, RecordRow, SinceView } from './contract.ts';
 import { teammate, startOfDay, daysAgo, median, line } from './util.ts';
-import { heldUntil, limitWords, repoMissing, codeKind, loginHold, loginWords } from './holds.ts';
+import { heldUntil, limitWords, repoMissing, codeKind, loginHold, loginWords, runnerHold, runnerWords } from './holds.ts';
 import { isHoldError } from '../adapters/limits.ts';
 
 // What the engine knows that the store doesn't: runs in flight and their latest lines.
@@ -65,6 +65,7 @@ export class Views {
     const held = (id: string | null | undefined): string | null => {
       const until = heldUntil(this.hq, id);
       if (until && id) return limitWords(this.hq, id, until);
+      if (id && runnerHold(this.hq, id)) return runnerWords(this.hq, id);
       return id && loginHold(this.hq, id) ? loginWords(this.hq, id) : null;
     };
     switch (item.state) {

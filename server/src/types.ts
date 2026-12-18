@@ -100,6 +100,7 @@ export interface RanAs {
   setting_sources?: string;
   cwd?: string;
   version?: string;
+  user?: string;           // the user it ran as, when that isn't the box's own (the runner)
   warnings: string[];      // anything weaker than asked for; shown red on the desk
 }
 

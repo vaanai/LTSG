@@ -187,7 +187,7 @@ Put the token in `/srv/hq/app/.env`:
 CLAUDE_CODE_OAUTH_TOKEN=<the token>
 ```
 
-The box strips its own secrets from every teammate run, but passes this one through, because it's Claude's own login.
+The box strips its own secrets from every teammate run, but passes this one through, because it's Claude's own login. (With the runner on, Claude runs as `hq-runner` instead: install and log it in as that user, [Teammates and the box's secrets](#the-runner-teammates-as-their-own-user-opt-in).)
 
 **If the login lapses** (the token expires, is revoked, or was never set), runs fail with "Invalid API key · Please run /login" or a 401. The box treats that as a missing sign-in, not as bad work: Claude's queued work waits ("Claude needs signing in on the box"), nothing counts against the record, and you get **one** alarm per hold: "Claude isn't signed in on the box. Run `claude setup-token` as the hq user." Put the new token in `.env` and restart, or just press **Resume** or **Retry** on the desk once you've fixed it. Without that, the box lets one item through every 15 minutes to see whether the sign-in is back, and everything picks up when one gets through. Work for other teammates keeps going the whole time.
 
@@ -357,7 +357,7 @@ sudo -iu hq ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519
 sudo cat /home/hq/.ssh/id_ed25519.pub   # add as a deploy key with write access on the repo
 ```
 
-Use `git@github.com:...` remotes for those projects. Teammates run as the same user, so they could push with this key too (see [Teammates and the box's secrets](#teammates-and-the-boxs-secrets)). If a push fails, the merge still happens on the box and you get a "push failed" note. `GITHUB_TOKEN` in `.env` isn't used by anything yet.
+Use `git@github.com:...` remotes for those projects. Teammates run as the same user by default, so they could push with this key too, unless you turn on the runner (see [Teammates and the box's secrets](#teammates-and-the-boxs-secrets)). If a push fails, the merge still happens on the box and you get a "push failed" note. `GITHUB_TOKEN` in `.env` isn't used by anything yet.
 
 **Webhooks** (needs [D5](#d5-opening-only-the-public-paths)):
 
@@ -425,16 +425,70 @@ Anything the planner tags as touching money waits for you on the plan card, gets
 
 ## Teammates and the box's secrets
 
-Plainly: **teammates run as the same `hq` user as the box.** A Claude or Grok run is a process on this server with the same file access as the box itself. A run that went looking could read `/srv/hq/app/.env` (the owner token, Grok Bot's token, the Telegram token, the webhook secret, the team-tool tokens), read `data/hq.db`, or push with the deploy key. Nothing walls them off today.
+Plainly: **by default, teammates run as the same `hq` user as the box.** A Claude or Grok run is a process on this server with the same file access as the box itself. A run that went looking could read `/srv/hq/app/.env` (the owner token, Grok Bot's token, the Telegram token, the webhook secret, the team-tool tokens), read `data/hq.db`, or push with the deploy key. The opt-in **runner** below walls that off.
 
-**What exists today, and what it does and doesn't do.** The box strips its own secrets out of every teammate's environment and every check's environment: the owner, Grok Bot, Grok API, Telegram, GitHub and team-tool tokens. Claude's login token passes through, because Claude needs it. So a teammate doesn't get the secrets handed to it, and one that runs `env` won't see them. That stops accidents (a secret pasted into a log, a test that prints its environment). It doesn't stop a run that opens `.env` on purpose. A few cheap steps help on top of that:
+**What's always on.** The box strips its own secrets out of every teammate's environment and every check's environment: the owner, Grok Bot, Grok API, Telegram, GitHub and team-tool tokens. Claude's login token passes through, because Claude needs it. So a teammate doesn't get the secrets handed to it, and one that runs `env` won't see them. That stops accidents (a secret pasted into a log, a test that prints its environment). On its own it doesn't stop a run that opens `.env` on purpose. A few cheap steps help on top of that:
 
 - `.env` is readable only by `hq` (`install.sh` sets `chmod 600`), so other users on the server can't read it. Keep it that way.
 - Give each repo its own deploy key with write access to that repo only, never your personal SSH key or a token for your whole account.
 - Keep money keys (PM's wallet) off this server entirely.
 - Change a token if a run's log ever shows it: edit `.env`, restart.
 
-**Not built yet: the real fix.** Run teammate processes as a separate `hq-runner` user that can read the worktrees it's given and nothing under `/srv/hq/app` (no `.env`, no `hq.db`, no deploy key), or run each teammate in a container with only its worktree mounted and an outbound allowlist. Either one means a run can't read the box's secrets even if it tries. It's on the list in [NEXT.md](NEXT.md#not-built-yet).
+### The runner: teammates as their own user (opt-in)
+
+**What it protects.** With `runner` on, Claude Code and Grok Build CLI start as a separate user, `hq-runner`, through `sudo`. The box itself stays `hq`. `hq-runner` can work in its worktree and read the team's copy of the repo, and that's it: it can't read `.env`, `hq.db`, other runs' logs, or `hq`'s home (where the deploy key and `hq`'s own Claude login live), and it has no sudo of its own. Git (worktrees, commits of leftovers, merges, pushes) and the checks stay with the box, as `hq`.
+
+**How the box does it.** Each run starts as `sudo -n -u hq-runner --preserve-env=<names> -- <claude> <the usual flags>`. The variables are the same ones the box passed before (its secrets already stripped), passed **by name**, so no value ever shows on a command line or in sudo's log. `HOME`, `USER` and `LOGNAME` are the runner's own. The launch contract doesn't change: same model, effort, permission flags, settings sources and team tools, and **Ran as** shows "as hq-runner". **Stop** and the wall clock still stop everything the run started: the box can't signal another user's processes, so it signals sudo (which passes it on) and runs `pkill` as `hq-runner` for the rest of the run's session.
+
+For this to work, the two users share a group, `hq-work`. When the runner is on, the box sets the modes itself:
+
+- `data/` is `0710`: the runner can pass through to what it's handed, but can't list it. `hq.db` is `0600`. `runs/` and each run's folder are `0710`; a run's `output.log` is `0600` (the box's); its `mcp.json` (that run's own team-tools token) and `system.md` are `0640`, group `hq-work`.
+- `data/worktrees/` and `data/scratch/` are group-writable and setgid, and each new worktree is made group read-write. A run with no folder of its own works in `data/scratch/run-<id>`.
+- Each project repo's git folder gets `core.sharedRepository=group`, and its `objects`, `refs`, `logs` and `worktrees` are shared with the group, so the runner can commit in its worktree. Its `config` and `hooks` stay `hq`'s: a hook the runner could write would run as the box.
+
+**Turn it on.**
+
+1. On the server, as your admin user:
+   ```sh
+   bash /srv/hq/app/deploy/install.sh --runner
+   ```
+   That creates `hq-runner` (no password, no login shell) and the group `hq-work` with both users in it, lets `hq-runner` pass through `/srv/hq` and `/srv/hq/app` (not read `.env`), closes `/home/hq` to it (`0750`), gives `hq-runner` a git config that trusts the worktrees, copies `hq`'s `~/.claude/settings.json` and `CLAUDE.md` if `hq-runner` has none, and writes `/etc/sudoers.d/hq-runner`, checked with `visudo` before it's installed:
+   ```
+   Defaults>hq-runner umask=0002, umask_override
+   hq ALL=(hq-runner) NOPASSWD:SETENV: /home/hq-runner/.local/bin/claude, /home/hq-runner/.local/bin/grok, /usr/bin/pkill
+   ```
+   `SETENV` is what lets the box pass the run's variables by name. The `umask` keeps what a teammate creates in its worktree writable by the group, so the box can commit it and clean the worktree up. `pkill` is how a Stop reaches the run's leftovers. It also adds a systemd drop-in (`/etc/systemd/system/hq.service.d/runner.conf`) that turns off `NoNewPrivileges` for the box, because that flag stops `sudo`. Pass `--claude PATH` or `--grok PATH` if they live elsewhere. It's safe to run again.
+2. **Install Claude Code for `hq-runner`.** `hq-runner` can't run the copy in `/home/hq`:
+   ```sh
+   sudo -u hq-runner -H bash -c 'cd && curl -fsSL https://claude.ai/install.sh | bash'
+   ```
+   That's the path the sudoers rule already names. If you put it somewhere else, run `install.sh --runner --claude <path>` again. Grok CLI the same way, if you use it.
+3. **Log Claude in as `hq-runner`.**
+   ```sh
+   sudo -u hq-runner -H /home/hq-runner/.local/bin/claude setup-token
+   ```
+   Put the token in `/srv/hq/app/.env` as `CLAUDE_CODE_OAUTH_TOKEN` (in place of `hq`'s, or keep `hq`'s; it's the same Claude plan either way). It reaches the runner the same way as before, through the run's environment. Everything else Claude keeps (settings, plugins, skills, sessions) lives in `/home/hq-runner/.claude`, so add plugins and skills there. If the sign-in lapses, the alarm says to run that command.
+4. **Settings.** In `hq.settings.json`:
+   ```json
+   "runner": { "user": "hq-runner" },
+   ```
+   and on the `claude` teammate `"bin": "/home/hq-runner/.local/bin/claude"` (on `grok-cli`, its path). The other `runner` fields have defaults: `sudo` (`/usr/bin/sudo`), `group` (`hq-work`), `pkill` (`/usr/bin/pkill`). A teammate's own `"run_as"` overrides `runner.user` for it; `"run_as": ""` keeps it as `hq`. The practice teammate stays `hq` unless you give it `run_as`.
+5. `sudo systemctl restart hq` (a restart is also what picks up `hq`'s new group).
+
+**The self-check.** On every start, and on **Resume**, the box starts each runner teammate's CLI with `--version` the way a real run starts. If sudo turns it away (no rule, no `SETENV`, `NoNewPrivileges` still on, the CLI not where the settings say, the group missing), nothing runs as `hq` instead: those teammates' work waits, and you get **one** alarm (`runner.unavailable`) with what sudo said and the exact sudoers line it needs. It checks again every 15 minutes, and **Resume** checks at once; when it passes, the work picks up (`runner.ok`). A run that sudo turns away later (say the rule was removed) is held the same way, and never counts against the teammate.
+
+**Take the wheel** for a runner's session: the command on the run opens it as `hq-runner` (`sudo -u hq-runner -H bash -c 'cd … && claude --resume …'`), because the session lives in `hq-runner`'s own `~/.claude`.
+
+**The tradeoff, honestly.**
+
+- **The checks still run as `hq`, in the worktree the teammate wrote.** A run that wanted to could change a test script so the checks read `.env` when the box runs them. So could a git hook a repo points at from its own files (`core.hooksPath` to a folder in the worktree). The runner closes the direct door, not this one. The next step is checks that run as the runner too, or in a container; it's on the list in [NEXT.md](NEXT.md#not-built-yet).
+- **Git is shared.** The runner can write any branch in a project's repo, including `main` locally, and could replace git objects. That's no worse than before (a teammate as `hq` could do all of it), the box's merges and undo still go through the queue, and only the box pushes.
+- **Caches.** The worktrees borrow the main checkout's `node_modules`, which `hq-runner` can read but not write. A tool that writes a cache into `node_modules` (Vite, some test runners) may complain when the teammate runs it; the box's checks, as `hq`, aren't affected.
+- **What's the runner's.** Plugins, skills, MCP servers and settings for Claude are read from `/home/hq-runner/.claude`. Anything only `hq` has, a run won't have.
+- **Repos elsewhere.** The box shares each project's git folder itself, but `hq-runner` also has to be able to reach the repo: `/srv/hq/repo` and `/srv/hq/play` are fine. For a repo outside `/srv/hq`, give `hq-work` passage to its folders (`sudo chgrp hq-work <dir> && sudo chmod g+x <dir>` on each one above it).
+- **sudo is in the path.** The box needs `NoNewPrivileges` off and a sudoers rule. The rule lets `hq` start only those binaries, only as `hq-runner`, which has less access than `hq`.
+
+**Turn it off:** set `"runner": { "user": "" }` and restart. The sudoers rule and the user can stay; nothing uses them.
 
 ---
 
@@ -450,5 +504,7 @@ Plainly: **teammates run as the same `hq` user as the box.** A Claude or Grok ru
 | `/srv/hq/repo` | The team's copy of this repo (the `hq` project). |
 | `/srv/hq/play` | The practice Playground repo. |
 | `/home/hq/.claude` | Claude Code's settings and sessions for the `hq` user. |
+| `/home/hq-runner/.claude` | With the runner on: Claude Code's settings, plugins and sessions for teammate runs. |
+| `/etc/sudoers.d/hq-runner` | With the runner on: what `hq` may start as `hq-runner`. |
 
 Back up `data/hq.db` while the box runs with `sqlite3 /srv/hq/app/data/hq.db ".backup /somewhere/hq.db"`. Nightly backups aren't built yet.

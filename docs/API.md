@@ -79,6 +79,8 @@ Every event has `type`, `importance` (`info`, `notable`, `needs_owner`, `alarm`)
 | `limit.reset` | info | The limit reset; waiting items pick up again |
 | `login.needed` | alarm | A teammate's tool isn't signed in on the box (for Claude: run `claude setup-token` as the `hq` user). Once per hold, not per item |
 | `login.cleared` | info | The sign-in hold ended: a run got through (`data.why: "signed_in"`) or you pressed Resume or Retry (`"owner"`) |
+| `runner.unavailable` | alarm | With `runner` set: sudo won't start teammates as the runner user, so their work waits (`data`: `user`, `message`, `sudoers`). Once per hold |
+| `runner.ok` | info | The runner check passed again; held work picks up |
 | `run.started`, `run.progress`, `run.finished` | info | A run's life |
 | `run.ran_as_warning` | notable | A run started weaker than asked for |
 | `review.done` | info | A reviewer's verdict |

@@ -34,6 +34,18 @@ export interface TeammateConfig {
   pass_env?: string[];
   // Grok cloud agents: link to an agent when the API doesn't return one; {id} is replaced.
   agent_url?: string;
+  // Run this teammate as another user (see `runner`). Unset: Claude and Grok CLI
+  // follow runner.user, the practice teammate runs as the box. "" keeps it with the box.
+  run_as?: string;
+}
+
+// Teammates as a separate user, walled off from the box's secrets (docs/SETUP.md,
+// "Teammates and the box's secrets"). Off while `user` is empty.
+export interface RunnerSettings {
+  user: string;     // e.g. "hq-runner"
+  sudo: string;     // absolute path to sudo
+  group: string;    // the group the box and the runner share for worktrees ("" = leave groups alone)
+  pkill: string;    // absolute path to pkill, which stops a run's leftovers as the runner
 }
 
 export interface Settings {
@@ -58,6 +70,7 @@ export interface Settings {
   // bot_login: the GitHub login the box's pushes show as (optional; the box also remembers what it pushed).
   // label: issues with this label become work. repos: "owner/name" -> project id when the remote doesn't say.
   github: { enabled: boolean; bot_login?: string; label?: string; repos?: Record<string, string> };
+  runner: RunnerSettings;
   teammates: TeammateConfig[];
   // Projects added on first start. After that the desk owns them (see seedProjects in main.ts).
   projects?: (Partial<Project> & { id: string; name: string })[];
@@ -118,6 +131,7 @@ export const DEFAULT_SETTINGS: Settings = {
   grokbot: { enabled: true, min_importance: 'notable' },
   alarm: { telegram: true, heartbeat_minutes: 10 },
   github: { enabled: false, bot_login: '', label: 'hq', repos: {} },
+  runner: { user: '', sudo: '/usr/bin/sudo', group: 'hq-work', pkill: '/usr/bin/pkill' },
   teammates: [],
 };
 

@@ -109,6 +109,7 @@ export interface RanAs {
   setting_sources?: string;
   cwd?: string;
   version?: string;
+  user?: string;
   warnings: string[];
 }
 

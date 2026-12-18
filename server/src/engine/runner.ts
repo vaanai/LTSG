@@ -1,7 +1,7 @@
 // Starts teammate runs through their adapters and watches them: records the
 // run, hands out a per-run token for the team tools, turns progress into
 // throttled desk events, and saves exactly what came back.
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { Hq } from './hq.ts';
@@ -14,6 +14,7 @@ import type { AdapterDeps } from '../adapters/index.ts';
 import { line } from './util.ts';
 import { isLimitError, isLoginError } from '../adapters/limits.ts';
 import type { LimitHit } from '../adapters/limits.ts';
+import { runAsFor, gidOf, passDir, shareDir, shareFile } from '../adapters/runas.ts';
 
 const PROGRESS_EVERY_MS = 10_000;
 const TOKEN_GRACE_MS = 10 * 60_000;
@@ -113,6 +114,19 @@ export class Runner {
     const dir = join(settings.data_dir, 'runs', String(run.id));
     mkdirSync(dir, { recursive: true });
     const logPath = join(dir, 'output.log');
+    // Through a runner, the run's folder can be passed through (not listed) by the shared
+    // group, so the runner reaches the files it's handed; its log stays the box's.
+    const runAs = runAsFor(settings, spec.teammate);
+    const gid = runAs?.group ? gidOf(runAs.group) : null;
+    if (runAs) {
+      passDir(join(settings.data_dir, 'runs'), gid);
+      passDir(dir, gid);
+      writeFileSync(logPath, '', { flag: 'a', mode: 0o600 });
+      chmodSync(logPath, 0o600);
+    }
+    // The runner can't read the box's own folder; with nowhere else to work, it gets a scratch folder.
+    let cwd = spec.cwd;
+    if (runAs && !cwd) { cwd = join(settings.data_dir, 'scratch', `run-${run.id}`); shareDir(cwd, gid); }
 
     // Local teammates get the team tools through a per-run MCP config.
     let mcpConfigPath: string | undefined;
@@ -123,6 +137,7 @@ export class Runner {
       writeFileSync(mcpConfigPath, JSON.stringify({
         mcpServers: { hq: { type: 'http', url: `http://${host}:${settings.port}/mcp`, headers: { Authorization: `Bearer ${token}` } } },
       }, null, 2), { mode: 0o600 });
+      if (runAs) shareFile(mcpConfigPath, gid);
     }
     run = store.updateRun(run.id, { log_path: logPath });
 
@@ -133,10 +148,11 @@ export class Runner {
     try {
       handle = adapter.start({
       run, item: spec.item, project: spec.project, teammate: spec.teammate, prompt: spec.prompt, system: spec.system,
-      cwd: spec.cwd, model: spec.model, effort: spec.effort, resumeSessionId: spec.resumeSessionId ?? undefined,
+      cwd, model: spec.model, effort: spec.effort, resumeSessionId: spec.resumeSessionId ?? undefined,
       mcpConfigPath, logPath, wallClockMs: settings.run_wall_clock_minutes * 60_000, repoUrl: spec.repoUrl ?? null,
-      baseRef: spec.project.default_branch,
+      baseRef: spec.project.default_branch, runAs, runnerGid: gid,
     }, p => {
+      if (runAs && p.ran_as) p.ran_as = { ...p.ran_as, user: runAs.user };
       const now = Date.now();
       entry.lastOutput = now;
       const patch: Partial<Run> = {};
@@ -180,6 +196,7 @@ export class Runner {
       status: 'failed', session_id: null, ran_as: null, cost_usd: null, turns: null, denials: [], result_text: null, handoff: null,
       error: err instanceof Error ? err.message : String(err), wheel: null,
     })).then(result => {
+      if (runAs && result.ran_as) result.ran_as = { ...result.ran_as, user: runAs.user };
       const handoff = result.handoff ?? entry.pendingHandoff;
       const final = store.updateRun(run.id, {
         status: result.status, ended_at: new Date().toISOString(), last_output_at: new Date(entry.lastOutput).toISOString(),

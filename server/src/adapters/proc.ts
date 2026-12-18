@@ -6,6 +6,8 @@ import type { ChildProcess } from 'node:child_process';
 import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { TeammateConfig } from '../config.ts';
+import type { RunAs } from './runas.ts';
+import { asRunner, stopAsRunner } from './runas.ts';
 
 // The box's own secrets never reach a teammate unless its config passes one through.
 const BOX_SECRETS = [
@@ -63,6 +65,8 @@ export interface ProcOpts {
   logPath: string;
   wallClockMs: number;
   onLine: (line: string) => void;
+  // Start it as another user through sudo (see runas.ts). Null: the box's own user.
+  runAs?: RunAs | null;
 }
 
 export interface ProcOutcome {
@@ -85,21 +89,32 @@ const EXIT_GRACE_MS = 3000;
 
 export function runProc(o: ProcOpts): Proc {
   mkdirSync(dirname(o.logPath), { recursive: true });
-  const log = createWriteStream(o.logPath, { flags: 'a' });
+  // With a runner, the run's log is the box's alone (the runner can pass through the run's folder).
+  const log = createWriteStream(o.logPath, o.runAs ? { flags: 'a', mode: 0o600 } : { flags: 'a' });
   const stderr = new Tail(4096);
   let timedOut = false;
   let cancelled = false;
   let spawnError: string | null = null;
 
-  const child = spawn(o.bin, o.args, { cwd: o.cwd, env: o.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const cmd = o.runAs ? asRunner(o.runAs, o.bin, o.args, o.env) : { bin: o.bin, args: o.args, env: o.env };
+  // Its own session (detached), so a stop reaches everything it started.
+  const child = spawn(cmd.bin, cmd.args, { cwd: o.cwd, env: cmd.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
 
   let settled = false;
+  const running = (): boolean => child.exitCode === null && child.signalCode === null;
   // The whole group, even when the CLI itself has already exited: what it started
-  // may still be running (and holding its output open).
+  // may still be running (and holding its output open). Through a runner, the
+  // processes belong to another user: sudo passes the signal on, and the runner's
+  // own pkill stops the rest of the session.
   const killGroup = (): void => {
     if (!child.pid || settled) return;
-    try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already gone */ }
-    const hard = setTimeout(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } }, 5000);
+    const pid = child.pid;
+    if (o.runAs) stopAsRunner(o.runAs, pid, 'TERM', running());
+    else { try { process.kill(-pid, 'SIGTERM'); } catch { /* already gone */ } }
+    const hard = setTimeout(() => {
+      if (o.runAs) stopAsRunner(o.runAs, pid, 'KILL', running());
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ }
+    }, 5000);
     hard.unref();
   };
 

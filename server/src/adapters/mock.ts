@@ -9,6 +9,8 @@
 //   mock:limit     the first run in a session stops at a usage limit
 //                  (resets after HQ_MOCK_LIMIT_RESET_MS, default an hour)
 //   mock:login     the first run in a session fails because "Claude" isn't signed in
+// With a `run_as` of its own, it makes its commit as that user through sudo, the
+// way a real CLI teammate runs through the runner.
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -16,8 +18,10 @@ import { randomBytes } from 'node:crypto';
 import type { Adapter, StartOpts, Progress, RunResult, RunHandle } from './types.ts';
 import { parseHandoff } from './types.ts';
 import type { RanAs } from '../types.ts';
-import { shellQuote } from './proc.ts';
+import { shellQuote, teammateEnv } from './proc.ts';
 import { limitError, loginError } from './limits.ts';
+import { asRunner, sudoRefusal } from './runas.ts';
+import type { RunAs } from './runas.ts';
 
 // Session id -> the prompt that started it, so a warm retry keeps its steering words.
 const sessions = new Map<string, string>();
@@ -25,8 +29,9 @@ const sessions = new Map<string, string>();
 const limited = new Set<string>();
 const signedOut = new Set<string>();
 
-function git(cwd: string, args: string[]): Promise<string> {
-  return new Promise((res, rej) => execFile('git', args, { cwd }, (err, out, errOut) => (err ? rej(new Error(errOut || err.message)) : res(out))));
+function git(cwd: string, args: string[], runAs?: RunAs | null, env?: NodeJS.ProcessEnv): Promise<string> {
+  const c = runAs ? asRunner(runAs, 'git', args, env ?? process.env) : { bin: 'git', args, env: undefined };
+  return new Promise((res, rej) => execFile(c.bin, c.args, { cwd, env: c.env }, (err, out, errOut) => (err ? rej(new Error(errOut || err.message)) : res(out))));
 }
 
 function block(tag: string, obj: unknown): string {
@@ -95,8 +100,16 @@ export const mockAdapter: Adapter = {
       let committed = false;
       if ((role === 'builder' || role === 'retry') && !question && o.cwd && existsSync(join(o.cwd, '.git'))) {
         appendFileSync(join(o.cwd, 'MOCK_NOTES.md'), `- #${o.item.id} ${o.item.title} (run ${o.run.id}, ${o.model}/${o.effort})\n`);
-        await git(o.cwd, ['add', 'MOCK_NOTES.md']);
-        await git(o.cwd, ['-c', 'user.name=Practice teammate', '-c', 'user.email=mock@hq.local', 'commit', '-q', '-m', `Practice change for #${o.item.id}`]);
+        const env = o.runAs ? teammateEnv(o.teammate) : undefined;
+        try {
+          await git(o.cwd, ['add', 'MOCK_NOTES.md'], o.runAs, env);
+          await git(o.cwd, ['-c', 'user.name=Practice teammate', '-c', 'user.email=mock@hq.local', 'commit', '-q', '-m', `Practice change for #${o.item.id}`], o.runAs, env);
+        } catch (err) {
+          // sudo turned it away: held like a missing sign-in, never the teammate's failure.
+          const refused = o.runAs ? sudoRefusal(err instanceof Error ? err.message : String(err)) : null;
+          if (refused) return result('failed', null, { error: loginError(refused), login: { message: refused } });
+          throw err;
+        }
         committed = true;
       }
       const handoff = {

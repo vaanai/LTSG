@@ -6,6 +6,8 @@ import type { Adapter, StartOpts, Progress, RunResult, RunHandle } from './types
 import { parseHandoff } from './types.ts';
 import type { RanAs } from '../types.ts';
 import { runProc, teammateEnv, oneLine, describeInput, modelMatches, shellQuote } from './proc.ts';
+import { loginError } from './limits.ts';
+import { sudoRefusal } from './runas.ts';
 
 export const DEFAULT_GROK_PERMISSION_ARGS = ['--always-approve'];
 export const GROK_UNVERIFIED = 'Grok CLI output format not yet verified on a live run';
@@ -109,6 +111,7 @@ export const grokCliAdapter: Adapter = {
       stdin: o.system ? `${o.system}\n\n---\n\n${o.prompt}` : o.prompt,
       logPath: o.logPath,
       wallClockMs: o.wallClockMs,
+      runAs: o.runAs,
       onLine: line => { const p = stream.push(line); if (p) onProgress(p); },
     });
     const done = proc.done.then((out): RunResult => {
@@ -119,7 +122,10 @@ export const grokCliAdapter: Adapter = {
         handoff: parseHandoff(text), error: null,
         wheel: { kind: 'command', label: 'Open the run log', value: `less ${shellQuote(o.logPath)}` },
       };
-      if (out.spawnError) return { ...base, error: `Could not start ${t.bin ?? 'grok'}: ${out.spawnError}` };
+      if (out.spawnError) return { ...base, error: `Could not start ${o.runAs ? o.runAs.sudo : t.bin ?? 'grok'}: ${out.spawnError}` };
+      // sudo turned it away before Grok started: held like a missing sign-in, never the teammate's failure.
+      const refused = o.runAs && !stream.initSeen && !text && !out.cancelled ? sudoRefusal(out.stderrTail) : null;
+      if (refused) return { ...base, error: loginError(refused), login: { message: refused } };
       if (out.cancelled) return { ...base, status: 'cancelled', error: 'stopped by the box' };
       if (out.timedOut) return { ...base, status: 'timeout', error: `Unfinished after ${Math.round(o.wallClockMs / 60000)} min; here's where I stopped: ${oneLine(text ?? 'no output yet', 300)}` };
       if (out.code !== 0) return { ...base, error: `exited with code ${out.code ?? out.signal}: ${out.stderrTail.trim().slice(-1500)}` };

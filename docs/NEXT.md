@@ -4,7 +4,7 @@ Written Dec 18, 2026, the night the first version was built, and updated after t
 
 ## Works and was tested
 
-58 automated tests pass (`npm test`), and the typecheck is clean. They run the real engine, real git and real HTTP against the practice teammate. Covered:
+82 automated tests pass (`npm test`), and the typecheck is clean. They run the real engine, real git and real HTTP against the practice teammate. Covered:
 
 - **The whole loop:** ask → plan card → go → run → checks → merge card → merge → undo, both inside the engine and over HTTP.
 - **Plans** start by themselves after the timer, but risky plans never do. Questions go to someone who can answer them.
@@ -18,6 +18,7 @@ Written Dec 18, 2026, the night the first version was built, and updated after t
 - **Usage limits:** work waits for the reset on the same model while others keep going. The reset time is read from what the CLI says.
 - **A missing sign-in:** a run that says it isn't logged in holds that teammate's work instead of failing it, raises one alarm per hold, lets one item through every 15 minutes, and clears on Resume or Retry (with the practice teammate's `mock:login`).
 - **A missing repo** makes code work wait, instead of turning into an answer.
+- **Teammates as their own user (the runner),** against a fake `sudo` that records how it's called and behaves like sudo without a terminal: the exact command shape (`sudo -n -u hq-runner --preserve-env=<names> -- <absolute bin> …`), the CLI seeing exactly the variables the box passes (plus the runner's own `HOME`, `USER`, `LOGNAME`) with no value on the command line, Stop and the wall clock reaching what the CLI started (through `pkill` as the runner; without it the test fails), sudo turning a run away becoming a hold instead of a failure, the self-check, and a failed self-check holding work with one alarm until Resume after the fix, then the practice teammate committing through sudo. The box's file modes (`hq.db` 0600, `data/` 0710, run logs 0600, worktrees group-writable, git hooks not) are checked too. All of it as one user in a container: no real sudo, no second user.
 - **A merge that can't happen** brings its card back.
 - **A quiet teammate** raises an alarm, gets stopped and retried, then waits for you.
 - **After a restart,** interrupted work continues warm.
@@ -49,13 +50,14 @@ These are written to the docs and the code's best reading, but nobody has run th
 - **Claude's sign-in messages.** The words the box reads as "not signed in" come from Claude Code's known messages ("Invalid API key · Please run /login", 401s); an expired `setup-token` on the server hasn't been seen yet.
 - **Failed-auth limits behind Funnel.** They count by the last `X-Forwarded-For` entry the proxy adds; not yet watched on a live Funnel.
 - **GitHub:** the deploy key push and a real webhook delivery.
+- **The runner (`hq-runner`) on the real server.** `install.sh --runner` has only been syntax-checked (`bash -n`; its sudoers text passes `visudo -c`). Still to see live: that sudo takes `--preserve-env=<list>` with `SETENV` and keeps `PATH` (or replaces it with its `secure_path`, which is fine for absolute paths); that the box's group changes take after the restart; that Claude Code as `hq-runner` commits in a worktree (shared git objects, `safe.directory`) and the box then cleans the worktree up (the `umask` rule); that Stop reaches a real Claude's subprocesses through real sudo; that the systemd drop-in really lets sudo run. First check: turn it on, restart, check the timeline shows no `runner.unavailable` alarm, then run one small item and read its Ran as ("as hq-runner").
 
 ## Not built yet
 
 From the plan, not in the code:
 
 - **Claude cloud sessions** as a place to launch work. Every Claude run is local Claude Code on the box.
-- **A sealed builder.** Teammates run as the same `hq` user as the box, so a run could read `.env` or use the push key if it went looking. Secrets are kept out of their environment, but nothing walls them off. A separate `hq-runner` user, or a container per run with an outbound allowlist, would. (SETUP, "Teammates and the box's secrets".)
+- **Checks as the runner.** With the runner on, teammates can't read `.env`, but the checks still run as `hq` in the worktree a teammate wrote, so a changed test script (or a hook a repo points at from its own files) could read it when the box runs it. Running the checks as `hq-runner` too, or in a container per run with an outbound allowlist, would close that. (SETUP, "Teammates and the box's secrets".)
 - **Checks the builder can't edit.** Checks run in the builder's own worktree, so a run could change a test to pass it. Hidden or protected tests and a secret scan aren't built either.
 - **Nightly backups** of `hq.db`. It's one command (SETUP has it), but nothing runs it.
 - **Canary reruns** that replay old work to catch a teammate getting worse.
@@ -87,6 +89,6 @@ Paste these into the command bar once the practice run works and Claude is on. T
 
 7. **Say which project an ask went to.** When I don't name a project, the ask goes to the most recently active one, which may not be what I meant. Have the planner pick the project from the words and the briefs, and say on the plan card which one it chose so I can catch it.
 
-8. **Wall teammates off from the box's secrets.** Teammates run as the same `hq` user, so a run could read `.env`. Run teammate processes as a separate `hq-runner` user that can only reach its worktree (or a container per run), keep the full-power launch contract intact, and tell me what I have to run on the server to set it up.
+8. **Run the checks as the runner too.** With the runner on, teammates can't read `.env`, but the box still runs the checks as `hq` in the worktree they wrote. Run them as `hq-runner` (through the same sudo rule, or a small wrapper it allows) so a changed test can't read the box's secrets, keep what the checks report the same, and tell me what changes on the server.
 
-Already done from the first list: rebuilding the desk on restart, the Settings page path and pause text, `hq.settings.json` in `.gitignore`, a fresh count when a teammate wakes a failed item, the project-notes team tool, failed-auth rate limits on the public doors, and recognising the box's own pushes without `bot_login`.
+Already done from the first list: rebuilding the desk on restart, the Settings page path and pause text, `hq.settings.json` in `.gitignore`, a fresh count when a teammate wakes a failed item, the project-notes team tool, failed-auth rate limits on the public doors, recognising the box's own pushes without `bot_login`, and teammates as their own user (`runner`, built but not yet tried live).

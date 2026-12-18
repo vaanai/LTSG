@@ -30,7 +30,9 @@ RestartSec=3
 # The box stops its runs and closes cleanly within ~10 s; give it a little more.
 TimeoutStopSec=30
 KillMode=control-group
-# Light hardening that doesn't get in a teammate's way.
+# Light hardening that doesn't get in a teammate's way. With teammates as their own
+# user (install.sh --runner), a drop-in (hq.service.d/runner.conf) turns
+# NoNewPrivileges off, because the box starts them through sudo.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

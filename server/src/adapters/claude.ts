@@ -10,6 +10,8 @@ import type { RanAs, Wheel } from '../types.ts';
 import { runProc, teammateEnv, oneLine, describeInput, modelMatches, shellQuote } from './proc.ts';
 import { detectLimit, limitError, detectLogin, loginError } from './limits.ts';
 import type { LimitHit } from './limits.ts';
+import { shareFile, sudoRefusal } from './runas.ts';
+import type { RunAs } from './runas.ts';
 
 export const DEFAULT_CLAUDE_PERMISSION_ARGS = ['--dangerously-skip-permissions'];
 // Past this, the system text goes through a file instead of the command line.
@@ -160,7 +162,12 @@ function denialText(d: unknown): string {
   return String(d);
 }
 
-export function claudeWheel(cwd: string, sessionId: string): Wheel {
+export function claudeWheel(cwd: string, sessionId: string, runAs?: RunAs | null, bin = 'claude'): Wheel {
+  // Through a runner, the session lives in the runner's own ~/.claude, so it opens as the runner.
+  if (runAs) {
+    const cmd = `cd ${shellQuote(cwd)} && ${shellQuote(bin)} --resume ${shellQuote(sessionId)}`;
+    return { kind: 'command', label: 'Open in Claude Code', value: `sudo -u ${shellQuote(runAs.user)} -H bash -c ${shellQuote(cmd)}` };
+  }
   return { kind: 'command', label: 'Open in Claude Code', value: `cd ${shellQuote(cwd)} && claude --resume ${shellQuote(sessionId)}` };
 }
 
@@ -211,6 +218,7 @@ export const claudeAdapter: Adapter = {
         const file = join(dirname(o.logPath), 'system.md');
         mkdirSync(dirname(file), { recursive: true });
         writeFileSync(file, o.system);
+        if (o.runAs) shareFile(file, o.runnerGid ?? null);
         args.push('--append-system-prompt-file', file);
       } else args.push('--append-system-prompt', o.system);
     }
@@ -230,11 +238,12 @@ export const claudeAdapter: Adapter = {
       stdin: o.prompt,
       logPath: o.logPath,
       wallClockMs: o.wallClockMs,
+      runAs: o.runAs,
       onLine: line => {
         const p = stream.push(line);
         if (!p) return;
         if (!wheelSent && stream.sessionId) {
-          p.wheel = claudeWheel(cwd, stream.sessionId);
+          p.wheel = claudeWheel(cwd, stream.sessionId, o.runAs, t.bin);
           p.session_id = stream.sessionId;
           wheelSent = true;
         }
@@ -259,9 +268,12 @@ export const claudeAdapter: Adapter = {
         result_text: r?.text ?? (stream.lastText || null),
         handoff: parseHandoff(r?.text ?? stream.lastText),
         error: null,
-        wheel: sessionId ? claudeWheel(cwd, sessionId) : null,
+        wheel: sessionId ? claudeWheel(cwd, sessionId, o.runAs, t.bin) : null,
       };
-      if (out.spawnError) return { ...base, error: `Could not start ${t.bin ?? 'claude'}: ${out.spawnError}` };
+      if (out.spawnError) return { ...base, error: `Could not start ${o.runAs ? o.runAs.sudo : t.bin ?? 'claude'}: ${out.spawnError}` };
+      // sudo turned it away before Claude started: held like a missing sign-in, never the teammate's failure.
+      const refused = o.runAs && !stream.ranAs && !r && !out.cancelled ? sudoRefusal(out.stderrTail) : null;
+      if (refused) return { ...base, error: loginError(refused), login: { message: refused } };
       if (out.cancelled) return { ...base, status: 'cancelled', error: 'stopped by the box' };
       if (out.timedOut) {
         const where = stream.lastText ? oneLine(stream.lastText, 300) : 'no output yet';

@@ -507,6 +507,7 @@ function RunCard({ run, now }: { run: Run; now: number }) {
             <span className={modelMismatch ? 'warn-text' : ''}>{ra.model ?? '?'}</span>
             {' · '}{ra.effort ?? '?'}
             {ra.permission_mode && <> · {ra.permission_mode}</>}
+            {ra.user && <> · as {ra.user}</>}
             {ra.tools != null && <> · {ra.tools} tools</>}
             {ra.skills != null && <> · {ra.skills} skills</>}
             {ra.mcp_servers && ra.mcp_servers.length > 0 && (

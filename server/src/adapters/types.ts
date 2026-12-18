@@ -4,6 +4,7 @@
 import type { Item, Project, Run, RanAs, Handoff, RunStatus, Wheel } from '../types.ts';
 import type { TeammateConfig } from '../config.ts';
 import type { LimitHit } from './limits.ts';
+import type { RunAs } from './runas.ts';
 
 export interface StartOpts {
   run: Run;
@@ -21,6 +22,8 @@ export interface StartOpts {
   wallClockMs: number;       // runaway guard
   repoUrl?: string | null;   // cloud teammates clone this (the project's remote URL)
   baseRef?: string;          // the branch cloud teammates start from
+  runAs?: RunAs | null;      // start the CLI as this user through sudo (null: the box's own user)
+  runnerGid?: number | null; // the shared group, for files the box writes for the runner
 }
 
 export interface Progress {

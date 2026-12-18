@@ -51,6 +51,8 @@ HQ is a switchboard, not an AI. It's one Node program on your server that holds 
 
 **A usage limit.** A run that stops at a vendor's usage or rate limit didn't fail on its merits. Its work waits for the reset, on the same teammate and model, and continues warm. Everyone else keeps going. You get one line per limit window. Limit stops don't count against the record.
 
+**The runner can't start a teammate.** With `runner` set, the box checks at start (and on Resume, and every 15 minutes while it fails) that sudo will start each runner teammate's CLI. If it won't, those teammates' work waits, nothing runs as `hq` instead, and one alarm (`runner.unavailable`) gives sudo's words and the sudoers line it needs. A run sudo turns away later is held the same way and never counts against the record.
+
 **A missing sign-in.** A run that stops because its tool isn't signed in on the box ("Please run /login", an invalid API key, a 401) didn't fail on its merits either. The box holds that teammate's queued work (and any teammate sharing the same login), marks it "Claude needs signing in on the box", and raises one alarm for the hold: "Claude isn't signed in on the box. Run `claude setup-token` as the hq user." Every 15 minutes it lets one item through to see whether the sign-in is back; your **Resume** or **Retry** clears the hold at once. When a run gets through, everything picks up. Sign-in stops don't count against the record.
 
 **The box restarts.** Runs that were going are marked "box restarted". Their items pick up again, continuing the same session where the teammate supports it. Before each start, systemd runs `scripts/prestart.ts`, which rebuilds the desk only if its sources are newer than the built copy, swaps the new build in only if it passed, and never stops the box from starting. The result shows on the timeline.
@@ -66,7 +68,7 @@ A teammate that runs weaker than when you use it directly defeats the point. So 
 - **Proves what ran.** The "Ran as" line comes from what the tool reported when it started: model, effort, permission mode, tool count, MCP servers, skills, version. Anything weaker than asked for is a red warning on the run and an event on the timeline.
 - **Treats refused steps as unverified.** Builders run with approvals off. If anything was still refused, the work is **unverified**, never "done", and you get a card.
 - **Uses the wall clock only as a runaway guard.** 3 hours by default (`run_wall_clock_minutes`). Hitting it ends with "unfinished, here's where I stopped", not a silent stop. There's no turn cap.
-- **Keeps the box's secrets out.** Teammate runs and checks get the environment minus the box's own tokens (owner, Grok Bot, Grok API, Telegram, GitHub, team-tool tokens). Claude's own login token passes through.
+- **Keeps the box's secrets out.** Teammate runs and checks get the environment minus the box's own tokens (owner, Grok Bot, Grok API, Telegram, GitHub, team-tool tokens). Claude's own login token passes through. With the runner on, Claude and Grok CLI also start as their own user (`hq-runner`, through sudo), so they can't open `.env` or `hq.db` either.
 
 For Grok (CLI and cloud) the box pins model and effort the same way. Their output formats aren't confirmed on a live run yet, so their "Ran as" carries a warning until they are.
 
@@ -80,7 +82,7 @@ Only a few things live in code, because a mistake there can't be taken back, or 
 - **Refused steps mean unverified.**
 - **The box merges, not the teammates.** Work lands only through the merge queue.
 - **A limit means wait, never downgrade.**
-- **The box's secrets never reach a teammate's environment.** (Teammates still run as the same `hq` user, so this isn't a wall; SETUP explains.)
+- **The box's secrets never reach a teammate's environment.** By default teammates run as the same `hq` user, so this isn't a wall. With `runner` set, they run as `hq-runner` through `sudo -n -u hq-runner --preserve-env=<names>`, sharing only worktrees and their own run's files through the `hq-work` group; the box keeps `.env`, `hq.db`, run logs, and each repo's git config and hooks to itself, and their work waits (one alarm) rather than run as `hq` when sudo won't start them. Checks still run as `hq` (SETUP, "Teammates and the box's secrets", says what that leaves open).
 - **Bad tokens get slowed down.** The doors that face the internet (`/mcp`, `/api/bot`, `/hooks/github`) answer `429` to an address after 20 failed tries in 10 minutes. Good tokens are never counted.
 
 Everything else is judgment: what an ask really is, who's best for it, which model and effort, how to split it, whether a change needs a second look, what to file as a follow-up, what's worth a lesson, when to ask you. The prompts in `prompts/` explain the purpose and leave the call to the teammate. They aren't rule lists, on purpose. Rules give an agent something to hide behind.
@@ -124,6 +126,7 @@ server/src/
     types.ts           the Adapter interface, handoff parsing
     index.ts           which adapter runs which teammate
     proc.ts            local processes: clean env, process groups, logs, wall clock
+    runas.ts           teammates as their own user: the sudo wrapper, shared modes, stopping through sudo, the self-check
     claude.ts          Claude Code headless, stream-json, Ran-as proof
     grok-cli.ts        Grok Build CLI (format unverified)
     grok-cloud.ts      Grok Build cloud agents API (shapes unverified)
@@ -153,7 +156,7 @@ deploy/                systemd units, install, update and practice scripts
 Everything is under `data_dir` (`data/` in the box's folder unless you set it):
 
 - **`hq.db`:** one SQLite file (WAL mode) with projects, items, runs, decisions, events, notes and a small key-value table. Back it up with `sqlite3 hq.db ".backup copy.db"`.
-- **`runs/<id>/output.log`:** each run's raw output, exactly as it came. `mcp.json` next to it holds that run's team-tools token (readable only by `hq`).
+- **`runs/<id>/output.log`:** each run's raw output, exactly as it came. `mcp.json` next to it holds that run's team-tools token (readable only by `hq`; with the runner on, also by the `hq-work` group so that run's teammate can read it, while the log stays `hq`'s alone).
 - **`worktrees/<project>/<item>`:** each item's git worktree while it's worked on; removed after merge or cancel. They borrow the main checkout's `node_modules`.
 - **`scratch/<item>`:** a working folder for research on projects without a repo.
 - **`watchdog.json`:** the watchdog's memory between checks.
