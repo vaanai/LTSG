@@ -18,6 +18,7 @@ let box: Box;
 let repoA: string;
 let repoB: string;
 let repoMany: string;
+let repoClash: string;
 
 before(async () => {
   dir = tempDir('hq-scn-projects-');
@@ -25,13 +26,15 @@ before(async () => {
   repoA = makeRepo(dir, 'alpha').repo;
   repoB = makeRepo(dir, 'beta').repo;
   repoMany = makeRepo(dir, 'many', { union: true }).repo;
+  repoClash = makeRepo(dir, 'clash').repo; // no union: two practice changes to MOCK_NOTES.md conflict
   box = await startBox(dir, {
     projects: [
       { id: 'alpha', name: 'Alpha', repo_path: repoA, checks: ['test -f MOCK_NOTES.md'] },
       { id: 'beta', name: 'Beta', repo_path: repoB, checks: ['test -f MOCK_NOTES.md'] },
       { id: 'many', name: 'Crowd', repo_path: repoMany, checks: ['test -f MOCK_NOTES.md'] },
+      { id: 'clash', name: 'Clash', repo_path: repoClash, checks: ['test -f MOCK_NOTES.md'] },
     ],
-    settings: { max_concurrent_runs: 8 },
+    settings: { max_concurrent_runs: 8, retry: { same_session_first: true, switch_vendor_after: 2, give_up_after: 3 } },
   });
 });
 
@@ -181,4 +184,52 @@ test('eight asks at once: all reach review, merge through the queue one after an
   assert.ok(subjects.every(s => s.startsWith('Revert')), 'two revert commits on top');
   const numbers = (await c.ok('GET', '/api/board')).numbers;
   assert.ok(numbers.undo_rate > 0);
+});
+
+test('a merge that conflicts goes back to the same session, leaves main clean, and gives up honestly when it never resolves', async () => {
+  const c = box.client;
+  const a = await c.launch({ project_id: 'clash', title: 'First note', body: 'add a note' });
+  const b = await c.launch({ project_id: 'clash', title: 'Second note', body: 'add a note' });
+  const [ca, cb] = await Promise.all([c.waitCard(a, 'merge'), c.waitCard(b, 'merge')]);
+  await c.answer(ca.id, 'merge');
+  await c.waitState(a, 'done');
+  const mainAfterA = sh(repoClash, 'rev-parse', 'main').trim();
+
+  // B touched the same lines: its merge conflicts and goes back to its own session.
+  await c.answer(cb.id, 'merge');
+  const conflict = await waitFor('the conflict event', async () =>
+    (await c.ok('GET', `/api/events?item_id=${b}&limit=200`)).events.find((e: any) => e.type === 'item.merge_conflict'));
+  assert.match(conflict.summary, /merge conflict in MOCK_NOTES\.md/);
+  assert.equal(conflict.importance, 'notable');
+  const clean = (): void => {
+    assert.ok(!existsSync(join(repoClash, '.git', 'MERGE_HEAD')), 'no merge left in progress');
+    assert.equal(sh(repoClash, 'status', '--porcelain').trim(), '', 'main checkout clean');
+    assert.doesNotMatch(readFileSync(join(repoClash, 'MOCK_NOTES.md'), 'utf8'), /^(<<<<<<<|=======|>>>>>>>)/m, 'no conflict markers on main');
+    assert.equal(sh(repoClash, 'rev-parse', 'main').trim(), mainAfterA, 'main is where A left it');
+  };
+  clean();
+
+  // The practice teammate can't resolve it, so each try comes back with the same conflict.
+  let rounds = 0;
+  await waitFor(`#${b} to give up`, async () => {
+    const d = await c.item(b);
+    if (d.item.state === 'failed') return true;
+    const card = (d.decisions ?? []).find((x: any) => x.kind === 'merge' && x.status === 'open');
+    if (card) { rounds++; await c.answer(card.id, 'merge'); }
+    return false;
+  }, 20_000, 50);
+  clean();
+  const d = await c.item(b);
+  const work = (d.runs as any[]).filter(r => r.role === 'builder' || r.role === 'retry').sort((x, y) => x.id - y.id);
+  assert.equal(work.length, 3, 'three tries in all');
+  assert.equal(work[1].resume_of, work[0].id, 'the first retry continues the same session');
+  assert.equal(work[1].session_id, work[0].session_id);
+  assert.ok(rounds >= 1);
+  assert.match(d.item.result, /Gave up after 3 tries\. Last problem: merge conflict in MOCK_NOTES\.md/);
+  assert.ok((await c.ok('GET', `/api/events?item_id=${b}&limit=200`)).events.some((e: any) => e.type === 'item.failed' && e.importance === 'notable'));
+  assert.equal(sh(repoClash, 'log', '--merges', '--format=%s', 'main').split('\n').filter(x => x.startsWith(`Merge #${b}:`)).length, 0);
+  // A fresh Retry from the owner starts the count again.
+  const retried = await c.ok('POST', `/api/items/${b}/action`, { action: 'retry', note: 'rebase on main first' });
+  assert.equal(retried.item.failures, 0);
+  await c.ok('POST', `/api/items/${b}/action`, { action: 'cancel' });
 });
