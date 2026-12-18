@@ -117,9 +117,11 @@ export class Store {
   // Changes to the shape of an existing hq.db, each applied once.
   private migrate(): void {
     const cols = (this.db.prepare('PRAGMA table_info(items)').all() as Row[]).map(r => String(r.name));
-    if (!cols.includes('origin_id')) {
+    if (!cols.includes('origin_id')) this.inTransaction(() => {
       // origin_id: the item a follow-up grew out of. parent_id now means only "a piece of this
       // split item" (cancelling a parent cancels its pieces, never its follow-ups).
+      // All in one transaction: a box stopped halfway would otherwise find the column there
+      // next start and never move the follow-ups off parent_id.
       this.db.exec('ALTER TABLE items ADD COLUMN origin_id INTEGER REFERENCES items(id)');
       // Items filed under one that was never split were follow-ups all along.
       this.db.exec(`UPDATE items SET origin_id = parent_id, parent_id = NULL
@@ -133,8 +135,13 @@ export class Store {
         const m = /\(Follow-up from #(\d+):/.exec(String(r.body));
         if (m) set.run(Number(m[1]), Number(r.id), Number(m[1]));
       }
-    }
+    });
     this.db.exec('CREATE INDEX IF NOT EXISTS items_origin ON items(origin_id)');
+  }
+
+  private inTransaction(fn: () => void): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { fn(); this.db.exec('COMMIT'); } catch (err) { try { this.db.exec('ROLLBACK'); } catch { /* already rolled back */ } throw err; }
   }
 
   private insert(table: string, obj: Record<string, unknown>): number {
