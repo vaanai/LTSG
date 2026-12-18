@@ -1,0 +1,211 @@
+// Scenarios about how teammates' work hangs together, over HTTP and the team tools:
+//  - a teammate's follow-up becomes its own item, planned and worked like any ask
+//  - a plan with several pieces becomes child items that run side by side; the
+//    parent finishes only when every piece has
+//  - two Duet sessions race to claim one item: exactly one gets it, the other is
+//    told plainly; Duet's question to the owner comes back on the item
+//
+// The planner here is a fake Grok cloud agent: the box's real planning path
+// (planner run → plan block → plan card → split) with the agent API answered in
+// this process by an injected fetch, so nothing leaves the machine.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { startBox, makeRepo, guardPath, sh, waitFor, tempDir, cleanup, mock, duet, DUET } from './helpers/scenario.ts';
+import type { Box } from './helpers/scenario.ts';
+import type { TeammateConfig } from '../src/config.ts';
+
+process.env.HQ_MOCK_DELAY_MS = '30';
+
+let dir: string;
+let box: Box;
+let repo: string;
+
+const planner: TeammateConfig = {
+  id: 'planner', name: 'Fake planner', adapter: 'grok-cloud', enabled: true, vendor: 'xai', good_at: 'planning only',
+  models: ['grok-plan'], default_model: 'grok-plan', default_effort: 'high', max_parallel: 4,
+};
+
+// The plan the fake planner writes for a prompt: two pieces when the ask says SPLIT-IN-TWO.
+function planFor(prompt: string): unknown {
+  const title = /# Something to plan \(item #\d+[^)]*\)\n\n([^\n]+)/.exec(prompt)?.[1]?.slice(0, 80) ?? 'Do it';
+  const piece = (t: string, brief: string): unknown => ({ title: t, teammate: 'mock', model: 'mock', effort: 'high', brief, done_when: 'the checks pass', risks: [] });
+  if (prompt.includes('SPLIT-IN-TWO')) {
+    return { kind: 'change', summary: 'Two independent pieces.', pieces: [piece('First piece', 'Write the first half.'), piece('Second piece', 'Write the second half.')] };
+  }
+  return { kind: 'change', summary: 'One piece.', pieces: [piece(title, prompt.slice(0, 200))] };
+}
+
+const agents = new Map<string, string>();
+let agentSeq = 0;
+const fakeGrok: typeof fetch = async (input, init) => {
+  const url = new URL(String(input));
+  const json = (o: unknown): Response => new Response(JSON.stringify(o), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  assert.equal(url.host, 'grok.invalid', 'the fake planner never reaches a real host');
+  if (init?.method === 'POST' && url.pathname === '/v1/agents') {
+    const body = JSON.parse(String(init.body));
+    const id = `plan-${++agentSeq}`;
+    agents.set(id, `Here's the plan.\n\n\`\`\`plan\n${JSON.stringify(planFor(body.prompt.text))}\n\`\`\`\n`);
+    return json({ id, status: 'RUNNING', model: { id: body.model.id } });
+  }
+  const m = /^\/v1\/agents\/([^/]+)(\/stop)?$/.exec(url.pathname);
+  if (m && m[2]) return json({ id: m[1], status: 'STOPPED' });
+  if (m) return json({ id: m[1], status: 'FINISHED', model: { id: 'grok-plan' }, result: agents.get(m[1]) ?? '' });
+  return new Response('not found', { status: 404 });
+};
+
+before(async () => {
+  dir = tempDir('hq-scn-team-');
+  guardPath(dir);
+  repo = makeRepo(dir, 'repo', { union: true }).repo;
+  box = await startBox(dir, {
+    projects: [{ id: 'demo', name: 'Demo', repo_path: repo, checks: ['test -f MOCK_NOTES.md'] }],
+    settings: {
+      teammates: [mock, duet, planner],
+      planner: { teammate: 'planner', model: 'grok-plan', effort: 'high' },
+      plan_autostart_seconds: 3600, // plan cards wait for an answer
+    },
+    secrets: { grokApiKey: 'fake-key', grokApiBase: 'http://grok.invalid' },
+    engine: { adapters: { fetch: fakeGrok, grokPollMs: 10 } },
+  });
+});
+
+after(async () => {
+  await box?.stop();
+  cleanup(dir);
+});
+
+test('a teammate\'s follow-up becomes its own item, is planned and is worked like any ask', async () => {
+  const c = box.client;
+  const parent = await c.launch({ project_id: 'demo', title: 'Change with a follow-up', body: 'mock:followup add a note' });
+  const card = await c.waitCard(parent, 'merge');
+  const follow = await waitFor('the follow-up item', async () =>
+    (await c.ok('GET', '/api/items?project_id=demo&limit=200')).items.find((i: any) => i.title === `Follow-up from #${parent}`));
+  const fd = await c.item(follow.id);
+  assert.equal(fd.item.source, 'teammate');
+  assert.match(fd.item.body, new RegExp(`\\(Follow-up from #${parent}: Change with a follow-up\\)`), 'the follow-up names where it came from');
+  assert.equal(fd.item.outside_text, 0);
+  const created = (await c.ok('GET', `/api/events?item_id=${follow.id}`)).events.find((e: any) => e.type === 'item.created');
+  assert.equal(created.importance, 'notable', 'the owner hears about work the team filed');
+  assert.equal(created.actor, 'mock');
+  // The lesson from the same handoff is kept on the project.
+  assert.ok((await c.item(parent)).notes.some((n: any) => n.kind === 'lesson'));
+
+  // The follow-up goes through the planner and waits on its plan card like an ask.
+  const plan = await c.waitCard(follow.id, 'plan');
+  assert.match(plan.facts, /Practice teammate \(mock, high\)/);
+  await c.answer(plan.id, 'go');
+  const fcard = await c.waitCard(follow.id, 'merge');
+  for (const d of [card, fcard]) await c.answer(d.id, 'merge');
+  await c.waitState(parent, 'done');
+  await c.waitState(follow.id, 'done');
+  assert.ok(sh(repo, 'log', '--merges', '--format=%s', 'main').includes(`Merge #${follow.id}: Follow-up from #${parent}`));
+});
+
+test('a follow-up is linked to the item it came from', {
+  todo: 'follow-ups filed from a handoff get no parent_id (engine.ts sideEffects → createAndPlan); only the body names the parent, so the desk can\'t show the link',
+}, async () => {
+  const c = box.client;
+  const parent = await c.launch({ project_id: 'demo', title: 'Another follow-up', body: 'mock:followup mock:question', kind: 'research' });
+  const follow = await waitFor('the follow-up item', async () =>
+    (await c.ok('GET', '/api/items?project_id=demo&limit=200')).items.find((i: any) => i.title === `Follow-up from #${parent}`));
+  const fd = await c.item(follow.id);
+  try {
+    assert.equal(fd.item.parent_id, parent);
+  } finally {
+    await c.ok('POST', `/api/items/${follow.id}/action`, { action: 'cancel' });
+  }
+});
+
+test('a plan in two pieces runs both side by side; the parent finishes only when both have', async () => {
+  const c = box.client;
+  const id = (await c.ok('POST', '/api/ask', { text: 'Build the two-part welcome SPLIT-IN-TWO', project_id: 'demo' })).item.id as number;
+  const plan = await c.waitCard(id, 'plan');
+  assert.match(plan.facts, /1\. Practice teammate \(mock, high\): First piece/);
+  assert.match(plan.facts, /2\. Practice teammate \(mock, high\): Second piece/);
+  const plannerRun = (await c.item(id)).runs.find((r: any) => r.role === 'planner');
+  assert.equal(plannerRun?.teammate, 'planner', 'the planner run planned it');
+  await c.answer(plan.id, 'go');
+
+  const kids = await waitFor('two pieces', async () => {
+    const all = (await c.ok('GET', '/api/items?project_id=demo&limit=200')).items as any[];
+    const k = all.filter(i => i.parent_id === id);
+    return k.length === 2 ? k.sort((a, b) => a.id - b.id) : null;
+  });
+  assert.deepEqual(kids.map(k => k.title), ['First piece', 'Second piece']);
+  assert.equal(await c.stateOf(id), 'running', 'the parent runs while its pieces do');
+  assert.ok((await c.ok('GET', `/api/events?item_id=${id}`)).events.some((e: any) => e.type === 'item.split'));
+
+  const [one, two] = await Promise.all(kids.map(k => c.waitCard(k.id, 'merge')));
+  const b1 = (await c.item(kids[0].id)).item.branch;
+  const b2 = (await c.item(kids[1].id)).item.branch;
+  assert.notEqual(b1, b2, 'each piece on its own branch');
+  // Both pieces were worked at the same time (their runs overlap).
+  const runOf = async (k: any): Promise<any> => (await c.item(k.id)).runs.find((r: any) => r.role === 'builder');
+  const [r1, r2] = await Promise.all(kids.map(runOf));
+  assert.ok(r1.started_at < r2.ended_at && r2.started_at < r1.ended_at, 'the two pieces ran side by side');
+
+  // One piece merged: the parent is still running.
+  await c.answer(one.id, 'merge');
+  await c.waitState(kids[0].id, 'done');
+  await new Promise(r => setTimeout(r, 200));
+  assert.equal(await c.stateOf(id), 'running', 'not done while a piece waits');
+  await c.answer(two.id, 'merge');
+  await c.waitState(kids[1].id, 'done');
+  await c.waitState(id, 'done');
+  const p = (await c.item(id)).item;
+  assert.match(p.result, new RegExp(`#${kids[0].id} First piece: done`));
+  assert.match(p.result, new RegExp(`#${kids[1].id} Second piece: done`));
+  assert.ok((await c.ok('GET', `/api/events?item_id=${id}`)).events.some((e: any) => e.type === 'item.done' && /All pieces/.test(e.summary)));
+  const merges = sh(repo, 'log', '--merges', '--format=%s', 'main');
+  for (const k of kids) assert.ok(merges.includes(`Merge #${k.id}:`));
+});
+
+test('two Duet sessions race for one item: one claims it, the other is told plainly; Duet\'s question comes back on the item', async () => {
+  const c = box.client;
+  const id = await c.launch({ project_id: 'demo', teammate: 'duet', model: 'opus', effort: 'high', title: 'Ask the testers', body: 'Find out how onboarding feels', kind: 'research' });
+  assert.deepEqual((await c.tool(DUET, 'next_work', {})).map((i: any) => i.id), [id]);
+
+  // Two sessions on the same Duet token claim at the same moment.
+  const [x, y] = await Promise.all([c.toolRaw(DUET, 'claim', { item_id: id }), c.toolRaw(DUET, 'claim', { item_id: id })]);
+  const wins = [x, y].filter(r => !r.isError);
+  const losses = [x, y].filter(r => r.isError);
+  assert.equal(wins.length, 1, 'exactly one claim wins');
+  assert.equal(losses.length, 1);
+  assert.equal(wins[0].json.state, 'running');
+  assert.match(losses[0].text, new RegExp(`#${id} isn't waiting for duet \\(it's running, for duet\\)`), 'the loser hears why');
+  const pullRuns = (await c.item(id)).runs.filter((r: any) => r.adapter === 'pull');
+  assert.equal(pullRuns.length, 1, 'one claim, one run');
+  assert.deepEqual(await c.tool(DUET, 'next_work', {}), [], 'nothing left for the other session to take');
+
+  // Duet asks the owner something mid-work.
+  const q = await c.tool(DUET, 'ask_owner', { item_id: id, question: 'Email all 12 testers or only the active ones?', options: [{ key: 'all', label: 'All 12' }, { key: 'active', label: 'Only active' }] });
+  assert.equal(q.kind, 'question');
+  assert.equal(q.asked_by, 'duet');
+  const needs = await c.ok('GET', '/api/bot/needs-me', undefined, 'scn-grokbot-token');
+  assert.match(needs.text, /Email all 12 testers/);
+  await c.answer(q.id, 'active', 'Skip the two who left.');
+
+  // The answer is on the item for Duet to read.
+  const ctx = await c.tool(DUET, 'item_context', { item_id: id });
+  const answer = ctx.notes.find((n: any) => n.kind === 'owner' && /Email all 12 testers/.test(n.body));
+  assert.ok(answer, 'the answer is a note on the item');
+  assert.match(answer.body, /A: Only active/);
+  assert.match(answer.body, /Skip the two who left/);
+  assert.equal((await c.item(id)).item.state, 'running', 'Duet keeps the item while it reads the answer');
+
+  // A question asked before claiming: the item stays queued for Duet, the answer waits on it.
+  const later = await c.launch({ project_id: 'demo', teammate: 'duet', model: 'opus', effort: 'high', title: 'Plan the survey', body: 'Draft questions', kind: 'research' });
+  const q2 = await c.tool(DUET, 'ask_owner', { item_id: later, question: 'Five questions or ten?', options: [{ key: '5', label: 'Five' }, { key: '10', label: 'Ten' }] });
+  await c.answer(q2.id, '5');
+  assert.deepEqual((await c.tool(DUET, 'next_work', {})).map((i: any) => i.id), [later], 'still waiting for Duet to pick it up');
+  assert.ok((await c.tool(DUET, 'item_context', { item_id: later })).notes.some((n: any) => /Five questions or ten\?\nA: Five/.test(n.body)));
+
+  // The winner hands off; a late handoff from the other session is refused.
+  await c.tool(DUET, 'handoff', { item_id: id, did: 'Asked the 10 active testers.', evidence: '10 emails', not_done: 'nothing', unsure: 'nothing', next: 'read replies', review_wanted: false });
+  await c.waitState(id, 'done');
+  const late = await c.toolRaw(DUET, 'handoff', { item_id: id, did: 'Me too.', evidence: '-', not_done: '-', unsure: '-', next: '-', review_wanted: false });
+  assert.equal(late.isError, true);
+  assert.match(late.text, new RegExp(`#${id} isn't claimed by duet`));
+  assert.match((await c.item(id)).item.result, /10 active testers/, 'the first handoff stands');
+  await c.ok('POST', `/api/items/${later}/action`, { action: 'cancel' });
+});
