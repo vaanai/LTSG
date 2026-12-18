@@ -127,7 +127,9 @@ export function createGrokCloudAdapter(deps: GrokCloudDeps): Adapter {
           if (cancelled) break;
           try { agent = await call(API.get(base, agentId)); } catch (err) { log('poll failed', String(err)); continue; }
           const status = API.status(agent);
+          // Every answer counts as a sign of life, so a long run with no change of status isn't taken for a quiet one.
           if (status !== lastStatus) { lastStatus = status; log('status', agent); onProgress({ line: `cloud agent ${status.toLowerCase() || 'working'}` }); }
+          else onProgress({});
           if (API.done.includes(status) || API.failed.includes(status)) {
             const final = API.text(agent) ?? null;
             const r: RunResult = {

@@ -80,6 +80,9 @@ export interface Proc {
   done: Promise<ProcOutcome>;
 }
 
+// How long output may stay open after the CLI itself exits.
+const EXIT_GRACE_MS = 3000;
+
 export function runProc(o: ProcOpts): Proc {
   mkdirSync(dirname(o.logPath), { recursive: true });
   const log = createWriteStream(o.logPath, { flags: 'a' });
@@ -90,8 +93,11 @@ export function runProc(o: ProcOpts): Proc {
 
   const child = spawn(o.bin, o.args, { cwd: o.cwd, env: o.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
 
+  let settled = false;
+  // The whole group, even when the CLI itself has already exited: what it started
+  // may still be running (and holding its output open).
   const killGroup = (): void => {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    if (!child.pid || settled) return;
     try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already gone */ }
     const hard = setTimeout(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } }, 5000);
     hard.unref();
@@ -101,11 +107,12 @@ export function runProc(o: ProcOpts): Proc {
   child.stdout!.setEncoding('utf8');
   child.stdout!.on('data', (chunk: string) => {
     log.write(chunk);
-    pending += chunk;
-    let nl: number;
-    while ((nl = pending.indexOf('\n')) >= 0) {
-      const line = pending.slice(0, nl).trim();
-      pending = pending.slice(nl + 1);
+    // Only the new chunk is searched, so one very long line costs no more than its length.
+    if (!chunk.includes('\n')) { pending += chunk; return; }
+    const parts = (pending + chunk).split('\n');
+    pending = parts.pop() ?? '';
+    for (const p of parts) {
+      const line = p.trim();
       if (line) safeLine(o.onLine, line);
     }
   });
@@ -118,7 +125,6 @@ export function runProc(o: ProcOpts): Proc {
   guard.unref();
 
   const done = new Promise<ProcOutcome>(resolveDone => {
-    let settled = false;
     const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
       if (settled) return;
       settled = true;
@@ -129,6 +135,18 @@ export function runProc(o: ProcOpts): Proc {
     };
     child.on('error', err => { spawnError = err.message; finish(null, null); });
     child.on('close', (code, signal) => finish(code, signal));
+    // The CLI exited but something it left behind still holds its output open:
+    // give the last lines a moment, then stop the leftovers so the run can end.
+    child.on('exit', (code, signal) => {
+      const t = setTimeout(() => {
+        if (settled) return;
+        killGroup();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        setTimeout(() => finish(code, signal), 200).unref();
+      }, EXIT_GRACE_MS);
+      t.unref();
+    });
   });
 
   return { child, cancel: () => { cancelled = true; killGroup(); }, done };
