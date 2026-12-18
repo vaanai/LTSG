@@ -60,7 +60,8 @@ export function Layout() {
 
   return (
     <div className="app">
-      <a href="#main" className="skip">Skip to content</a>
+      {/* Focus moves by script, so the link also works with the demo's #/ routes. */}
+      <a href="#main" className="skip" onClick={e => { e.preventDefault(); document.getElementById('main')?.focus(); }}>Skip to content</a>
       <header className="topbar">
         <NavLink to="/" className="brand" aria-label="LTSG home">
           <Logo size={26} />
@@ -98,7 +99,7 @@ export function Layout() {
         </div>
       </header>
 
-      <main id="main" className="main" key={loc.pathname.split('/')[1]}>
+      <main id="main" className="main" tabIndex={-1} key={loc.pathname.split('/')[1]}>
         <ErrorBoundary key={loc.pathname} where={loc.pathname}>
           <Outlet />
         </ErrorBoundary>

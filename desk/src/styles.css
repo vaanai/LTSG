@@ -290,6 +290,13 @@ input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; accent-color:
 .live-reconnecting { background: var(--amber); animation: pulse 1.2s infinite; }
 .ask-btn { color: var(--muted); font-weight: 500; min-width: 210px; justify-content: space-between; }
 .main { max-width: 1280px; margin: 0 auto; padding: 1.25rem max(1.1rem, var(--safe-right)) 6rem max(1.1rem, var(--safe-left)); }
+.main:focus { outline: none; }
+/* A new screen settles in rather than snapping (keyed per section in Layout). */
+.main { animation: settle .22s var(--ease); }
+@keyframes settle { from { opacity: 0; transform: translateY(3px); } }
+/* Page titles: the same breathing room under every one. */
+.main > * > h1:first-child, .main > * > .row:first-child { margin-bottom: var(--s-4); }
+.main > * > h1:first-child + p.muted { margin-top: calc(-1 * var(--s-2)); margin-bottom: var(--s-4); max-width: var(--measure); }
 .boot { padding: 3rem 1rem; text-align: center; }
 
 .fab, .tabbar { display: none; }
@@ -334,9 +341,11 @@ input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; accent-color:
 .meters-links { margin: .8rem 0 0; }
 .meters-links a { text-decoration: none; color: var(--accent); font-weight: 550; }
 .since {
-  background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent);
-  border-radius: var(--radius); padding: .9rem 1.1rem; margin-bottom: 1.25rem; box-shadow: var(--shadow);
+  /* News, not a decision: neutral, so the saffron cards below stay the loudest thing. */
+  background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--border-strong);
+  border-radius: var(--radius); padding: .9rem 1.1rem; margin-bottom: var(--s-5); max-width: 980px;
 }
+.since li { max-width: var(--measure); }
 .since h2 { font-size: 1rem; }
 .since ul { padding-left: 1.1rem; }
 .since li { margin: .2rem 0; }

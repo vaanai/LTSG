@@ -46,6 +46,7 @@ something to show. Item #58 rests on a Claude usage limit; #59 has a 65-file dif
 
 ```sh
 npm --prefix desk run demo         # builds desk/dist-demo and serves it → http://localhost:7421
+npm --prefix desk run demo -- --host   # same, reachable from your phone on the same network
 npm --prefix desk run build:demo   # just the build: put desk/dist-demo on any static host
 ```
 
@@ -84,6 +85,21 @@ npm --prefix desk run preview   # serve the build on :4173 (proxies the API too)
 - `src/lib/ui.tsx`: command bar, help, toasts, the small confirm dialog, global keys.
 - `src/lib/rows.ts`: j/k focus through `[data-row]` rows.
 - `src/pages/*`: one file per screen (`Since.tsx` is "Since you left" in full).
+- `src/styles.css`: the whole look. Tokens at the top (type steps `--t-*`,
+  spacing `--s-*`, radii, colours for light and dark); saffron is kept for what
+  needs you, so decision cards are the loudest thing on any screen.
+- `src/lib/theme.ts`: Light / Dark / Match the device (Settings → Look), kept per
+  device; `html[data-theme]` overrides `prefers-color-scheme`.
+- `src/lib/format.ts`: times read the way you'd say them (`when()`: "just now",
+  "2 min ago", "today 3:40 PM", "yesterday 9:05 AM").
+- `src/lib/href.ts`: full-page links that work with real paths (the box) and
+  `#/` routes (the demo).
+- `src/demo/install.ts` + `dev/mock-box.mjs`: demo mode (above).
+- `src/components/Logo.tsx` and `dev/icons.mjs`: the mark, a seated Buddha in
+  meditation (halo, hands in the lap, lotus seat). `npm run icons` rewrites the
+  favicon and icon SVGs in `public/`; with `RESVG` pointing at a folder that has
+  `@resvg/resvg-js` installed (anywhere outside the repo) it also renders the
+  192/512, maskable and apple-touch PNGs, which are committed.
 
 A run that fails with an error starting `limit:` is a usage-limit hold, shown as
 a wait (blue, "resting until the limit resets"), never as a failure.

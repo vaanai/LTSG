@@ -42,6 +42,8 @@ Open http://localhost:7420. `practice.mjs on` copies the example settings to `hq
 
 Press `⌘K`, type `in Playground: add a hello line to the README`, press **Go** on the plan card, then **Merge**. Then try **Undo**. `node deploy/practice.mjs off` puts Claude back.
 
+Just want to look first? `npm --prefix desk install && npm --prefix desk run demo` opens the desk on http://localhost:7421 with a pretend company that lives in the page: no box, nothing real, **Reset** starts over.
+
 ## Docs
 
 - [Setup](docs/SETUP.md): from a fresh server to the team working, step by step
