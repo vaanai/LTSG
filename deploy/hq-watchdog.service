@@ -1,0 +1,16 @@
+# Runs scripts/watchdog.ts once. Started every 2 minutes by hq-watchdog.timer.
+# If /health fails twice in a row, or the heartbeat goes stale, it texts you on
+# the Telegram alarm bot (once per outage, and again when the box is back).
+[Unit]
+Description=HQ watchdog (one check)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=hq
+Group=hq
+WorkingDirectory=/srv/hq/app
+EnvironmentFile=-/srv/hq/app/.env
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node --disable-warning=ExperimentalWarning scripts/watchdog.ts
+TimeoutStartSec=60

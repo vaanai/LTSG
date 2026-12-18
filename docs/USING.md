@@ -1,0 +1,143 @@
+# Using the desk
+
+The desk is a web page served by the box. It works on your phone and your laptop. You're the boss: you say what you want, answer the few cards that are really yours, and check the record now and then. The team does the rest.
+
+Keys work on the laptop. Press `?` anywhere for the full list.
+
+## Home
+
+Home answers "what needs me, and what's moving?" in one screen.
+
+- **Needs you.** Open cards, grouped by kind, risky ones first. Answer them right there.
+- **Moving.** What's being worked on, who's on it, the last thing it said.
+- **Stuck.** Items that went quiet, failed or got refused steps, and what they're waiting on ("Claude limit (resets 3:00 PM)", "you (retry or cancel)").
+- **Waiting.** Queued work and pull work for Duet or Muse.
+- **Done today.** Merged, answered, cancelled.
+- **Meters.** Runs going, runs and spend today.
+- **Four numbers** over the last 7 days: how fast work gets picked up, retries per merged change, how much merged work got undone, how many decisions you made. Fewer decisions with a low undo rate means the team's judgment is holding.
+- **Since you left.** When you come back after a while, a banner sums up what happened. `g b` (or "since I left" in the command bar) opens the full view, with a day or a week back one tap away.
+
+Keys: `j`/`k` move through the rows, `space` peeks at an item's last handoff, `o` or `enter` opens it, `y` or `1`–`3` answers the focused card.
+
+## The command bar (⌘K)
+
+Press `⌘K` (`Ctrl K` on Windows, or `/`) and just say what you want. It goes to the planner, which decides what kind of thing it is and who should do it. The bar follows the item, and the plan card shows up right there when it's ready.
+
+Things you can type:
+
+- **A feature:** `add a dark mode toggle to the desk settings page`
+- **A bug:** `the deck skips the last card when I press n twice, find out why and fix it`
+- **A question:** `which teammate has the lowest undo rate this month?`
+- **Research:** `look into how other people run Grok Build headless and what output format it uses`
+- **Name a project** if it's not obvious: `in PM: make the scorer ignore holidays`. If you don't name one, it goes to the most recently active project.
+
+A few words act straight away instead:
+
+- `pause everything` / `resume`
+- `quiet` / `normal`. Quiet tells Grok Bot to hold everything except cards and alarms.
+- `since I left`
+- `deck`, `launch`, `new project`
+
+`.` on its own pauses or resumes too. Pause stops anything new from starting. Runs already going finish what they're doing.
+
+## The deck
+
+The deck (`g d`) shows your open cards one at a time, so you can clear them fast.
+
+| Key | Does |
+|---|---|
+| `y` | Answer with the default |
+| `1`–`3` | Pick that answer |
+| `n` | Not now (skip it; it stays open) |
+| `j` / `k` | Next / previous card |
+| `x` | Select for a batch |
+| `shift-y` | Approve every selected card with its default |
+| `o` / `enter` | Open the item |
+
+On the phone: swipe right for the default, left for not now, tap to open.
+
+Batch approve skips anything about money, public posts, secrets or irreversible deletes. You'll be asked to confirm those one by one.
+
+Only reversible cards act on their own if you don't answer: a plan goes ahead after 2 minutes; a teammate's question with a default after 30. Merge cards wait for you unless you set `merge_card_timeout_minutes`.
+
+## Reviewing an item
+
+Open any item to see the whole story:
+
+- **Asked:** your words, marked **outside text** if it came from someone else.
+- **Handoff:** what the teammate did, the evidence, what's not done, what it's unsure of.
+- **Checks:** pass or fail, with the output that matters.
+- **Reviewer:** the second opinion, when there was one.
+- **Changes:** the diff.
+- **Plan** and **Pieces:** what the planner decided, and any child items.
+- **Runs:** each attempt, with "Ran as" (the model, effort and setup that actually ran) and any warnings in red.
+- **Timeline** and **Notes.**
+
+Buttons: **Merge**, **Ask for changes** (your note goes back to the same session), **Undo** (`u`), **Retry**, **Stop**, **Cancel item**, and raise or lower priority. `r` lets you reply or steer a running item.
+
+**Undo** reverts the merge commit and pushes it. It's one step because every merge is a single merge commit.
+
+## Take the wheel
+
+Every Claude run is a real Claude Code session. Press `w` on an item (or **Take the wheel**) to copy the command that opens it, then paste it in a terminal on the box:
+
+```
+cd /srv/hq/app/data/worktrees/<project>/<item> && claude --resume <session-id>
+```
+
+You're now inside the same session, with everything the teammate knew. Grok cloud runs link to their page instead.
+
+## Launch, with every setting
+
+The command bar lets the planner choose. **Launch** (`g l`) is for when you want to choose yourself:
+
+- **What** and **More context**
+- **Project** and **kind** (change or research)
+- **Who:** any teammate, with what it's good at
+- **Model** and **effort** (low to max)
+- **Attempts:** best of 1, 2 or 3. Extra attempts alternate between vendors when both are on.
+- **Force a review.** Otherwise the teammate decides.
+
+"Will run as" shows exactly what you're about to start. Launch skips the planner and goes straight to the teammate.
+
+## Projects
+
+Each project has a repo, checks, a merge mode, and two pieces of text the team reads on every run:
+
+- **Brief:** what you want from this project, in your words. The planner reads it every time it plans.
+- **Notes:** a short, living memory.
+
+Keep both short. They're the team's memory and go into every context pack, so a long brief buries the point. Lessons the team learns pile up separately, as notes on the record.
+
+Also per project:
+
+- **Checks:** the commands that must pass before a merge, like `npm run typecheck` and `npm test`.
+- **Merge:** **I merge** (you get a card) or **Merge on green** (the box merges after the checks, unless the work is risky, came from outside text, or a reviewer had concerns).
+- **Pause:** stops new work on just this project.
+
+## Team
+
+**Team** (`g t`) shows the record per teammate, over 30 days: runs, merged, undone, failed, unverified, how often each asked for a review or skipped one, average cost and time. Below that, the latest lessons.
+
+This is information, not a score. The planner reads the same record when it decides who gets what. If a teammate's undo rate climbs on one kind of work, it'll get less of that work without anyone writing a rule.
+
+**Runs** (`g r`) lists every run with its "Ran as" line. **Settings** (`g s`) shows the settings and which secrets are set, and has pause, quiet, restart and sign out.
+
+## Grok Bot
+
+Grok Bot is how you reach the box from your phone without opening the desk. The box posts to Grok Bot when something's worth your attention, and Grok Bot calls the box back when you answer. What you can say depends on how you set up the routine (see SETUP, step D7), but the box supports:
+
+- **"What needs me?"** Lists open cards, each with a number and its choices:
+  ```
+  #14 Merge #31: dark mode toggle?
+  1. Merge (default)  2. Ask for changes  3. I'll look first
+  ```
+- **Answering by number.** "14, 1" merges it. You can add a note: "14, 2, make the toggle bigger".
+- **Asking for work.** Anything else you tell it becomes an item, just like the command bar.
+- **"Pause" / "resume"**, **"quiet" / "normal"**, **"restart"**.
+- **"Undo"** undoes the last merge. "Undo #14" undoes that one.
+- **"What happened since…"** gives the same lines as the "Since you left" view.
+
+While you're at the desk, Grok Bot stays quiet except for alarms. In quiet mode it only brings cards and alarms. Several updates about one item within a minute arrive as one message.
+
+If the box itself goes down, Telegram tells you (the watchdog), because Grok Bot can't.

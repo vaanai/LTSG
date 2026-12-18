@@ -1,0 +1,33 @@
+# The HQ box. Install: sudo cp deploy/hq.service /etc/systemd/system/ && sudo systemctl daemon-reload
+# Then: sudo systemctl enable --now hq    Logs: journalctl -u hq -f
+[Unit]
+Description=HQ (LTSG): switchboard and desk for the AI company
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hq
+Group=hq
+WorkingDirectory=/srv/hq/app
+# Secrets. The box also reads this file itself, so running it by hand works the same way.
+EnvironmentFile=-/srv/hq/app/.env
+# Services start with a bare PATH. Teammate CLIs (claude, grok) usually live in ~/.local/bin.
+Environment=PATH=/home/hq/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/home/hq
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/env node --disable-warning=ExperimentalWarning server/src/main.ts
+# Always come back. The box exits with code 75 when it wants a fresh start
+# (after it merges a change to its own code, or "restart" from the desk or Grok Bot).
+Restart=always
+RestartSec=3
+# The box stops its runs and closes cleanly within ~10 s; give it a little more.
+TimeoutStopSec=30
+KillMode=control-group
+# Light hardening that doesn't get in a teammate's way.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

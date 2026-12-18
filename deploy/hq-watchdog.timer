@@ -1,0 +1,12 @@
+# Install: sudo cp deploy/hq-watchdog.* /etc/systemd/system/ && sudo systemctl daemon-reload
+# Then: sudo systemctl enable --now hq-watchdog.timer
+[Unit]
+Description=Check on HQ every 2 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
