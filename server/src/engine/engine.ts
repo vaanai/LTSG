@@ -1923,7 +1923,7 @@ export class Engine implements EngineApi {
         this.project(p.project_id);
         const item = p.item_id ? this.item(p.item_id) : null;
         const n = this.note(item, p.project_id, p.kind ?? 'context', p.body, caller);
-        this.hq.bus.emit({ type: 'note.added', importance: 'info', actor: caller, project_id: p.project_id, item_id: item?.id ?? null, summary: `${caller} left a ${p.kind ?? 'context'} note: ${line(p.body, 120)}` });
+        this.hq.bus.emit({ type: 'note.added', importance: 'info', actor: caller, project_id: n.project_id ?? p.project_id, item_id: item?.id ?? null, summary: `${caller} left a ${p.kind ?? 'context'} note: ${line(p.body, 120)}` });
         return n;
       },
 
