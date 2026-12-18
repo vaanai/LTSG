@@ -34,7 +34,7 @@ before(async () => {
       { id: 'many', name: 'Crowd', repo_path: repoMany, checks: ['test -f MOCK_NOTES.md'] },
       { id: 'clash', name: 'Clash', repo_path: repoClash, checks: ['test -f MOCK_NOTES.md'] },
     ],
-    settings: { max_concurrent_runs: 8, retry: { same_session_first: true, switch_vendor_after: 2, give_up_after: 3 } },
+    settings: { max_concurrent_runs: 3, retry: { same_session_first: true, switch_vendor_after: 2, give_up_after: 3 } },
   });
 });
 
@@ -142,6 +142,15 @@ test('eight asks at once: all reach review, merge through the queue one after an
   assert.equal(new Set(ids).size, N);
 
   const cards = await Promise.all(ids.map(id => c.waitCard(id, 'merge', 30_000)));
+  // Never more than max_concurrent_runs (3) at once; the rest waited their turn.
+  const runs = (await Promise.all(ids.map(async id => (await c.item(id)).runs as any[]))).flat().filter(r => r.role === 'builder');
+  assert.equal(runs.length, N);
+  const edges = runs.flatMap(r => [[Date.parse(r.started_at), 1], [Date.parse(r.ended_at), -1]] as [number, number][]).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  let live = 0;
+  let peak = 0;
+  for (const [, d] of edges) { live += d; peak = Math.max(peak, live); }
+  assert.ok(peak <= 3, `at most 3 runs at once (saw ${peak})`);
+  assert.ok(peak >= 2, 'they did run side by side');
   for (const id of ids) assert.equal(await c.stateOf(id), 'review');
   const branches = await Promise.all(ids.map(async id => (await c.item(id)).item.branch as string));
   assert.equal(new Set(branches).size, N, 'each item has its own branch');
