@@ -600,7 +600,7 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
   const { refreshBoard } = useLive();
   const [compose, setCompose] = useState<'changes' | 'reply' | null>(null);
   const [note, setNote] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<ItemAction | null>(null);  // the action on its way
   const takeWheel = useTakeWheel(detail.runs);
 
   const s = item.state;
@@ -613,7 +613,7 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
 
   const act = useCallback(async (action: ItemAction, text?: string, ask?: { title: string; body?: string; ok: string; danger?: boolean }) => {
     if (ask && !(await confirm(ask))) return;
-    setBusy(true);
+    setBusy(action);
     try {
       await api.itemAction(item.id, action, text);
       toast(ACTION_DONE[action] ?? 'Done', 'good');
@@ -624,7 +624,7 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
     } catch (err) {
       toast(errorText(err), 'bad');
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }, [confirm, item.id, onDone, refreshBoard, toast]);
 
@@ -664,19 +664,19 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
           <div className="row">
             <span className="muted small hide-narrow">⌘↵ to send</span>
             <button type="button" className="btn btn-quiet push" onClick={() => setCompose(null)}>Cancel</button>
-            <button className="btn btn-primary" disabled={busy || !note.trim()}>{compose === 'changes' ? 'Send back' : 'Send'}</button>
+            <button className="btn btn-primary" disabled={!!busy || !note.trim()} aria-busy={busy === compose || undefined}>{compose === 'changes' ? 'Send back' : 'Send'}</button>
           </div>
         </form>
       )}
       <div className="action-buttons">
-        {reviewable && <button className="btn btn-primary" disabled={busy} onClick={() => act('merge')}>Merge</button>}
-        {reviewable && <button className="btn" disabled={busy} onClick={() => setCompose('changes')}>Ask for changes</button>}
-        <button className="btn" disabled={busy} onClick={() => setCompose('reply')} title="r">{running ? 'Steer' : 'Reply'}</button>
-        {hasWheel && <button className="btn" disabled={busy} onClick={takeWheel} title="w">Take the wheel</button>}
-        {ended && <button className="btn" disabled={busy} onClick={() => act('retry')}>Retry</button>}
-        {undoable && <button className="btn" disabled={busy} onClick={undo} title="u">Undo</button>}
-        {running && <button className="btn" disabled={busy} onClick={() => act('stop', undefined, { title: `Stop the run on #${item.id}?`, body: 'You can retry after.', ok: 'Stop it' })}>Stop</button>}
-        {!finished && <button className="btn btn-quiet push" disabled={busy} onClick={() => act('cancel', undefined, { title: `Cancel #${item.id}?`, body: 'Any run on it stops and its cards close.', ok: 'Cancel item', danger: true })}>Cancel item</button>}
+        {reviewable && <button className="btn btn-primary" disabled={!!busy} aria-busy={busy === 'merge' || undefined} onClick={() => act('merge')}>Merge</button>}
+        {reviewable && <button className="btn" disabled={!!busy} onClick={() => setCompose('changes')}>Ask for changes</button>}
+        <button className="btn" disabled={!!busy} onClick={() => setCompose('reply')} title="r">{running ? 'Steer' : 'Reply'}</button>
+        {hasWheel && <button className="btn" disabled={!!busy} onClick={takeWheel} title="w">Take the wheel</button>}
+        {ended && <button className="btn" disabled={!!busy} aria-busy={busy === 'retry' || undefined} onClick={() => act('retry')}>Retry</button>}
+        {undoable && <button className="btn" disabled={!!busy} aria-busy={busy === 'undo' || undefined} onClick={undo} title="u">Undo</button>}
+        {running && <button className="btn" disabled={!!busy} aria-busy={busy === 'stop' || undefined} onClick={() => act('stop', undefined, { title: `Stop the run on #${item.id}?`, body: 'You can retry after.', ok: 'Stop it' })}>Stop</button>}
+        {!finished && <button className="btn btn-quiet push" disabled={!!busy} aria-busy={busy === 'cancel' || undefined} onClick={() => act('cancel', undefined, { title: `Cancel #${item.id}?`, body: 'Any run on it stops and its cards close.', ok: 'Cancel item', danger: true })}>Cancel item</button>}
       </div>
     </div>
   );

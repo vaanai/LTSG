@@ -44,7 +44,7 @@ export function Login() {
           />
         </label>
         {error && <p className="error-line" role="alert">{error}</p>}
-        <button className="btn btn-primary btn-wide" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+        <button className="btn btn-primary btn-wide" disabled={busy} aria-busy={busy || undefined}>{busy ? 'Signing in' : 'Sign in'}</button>
         <p className="muted small">On a box with no token set (dev mode), just press Sign in.</p>
       </form>
     </div>

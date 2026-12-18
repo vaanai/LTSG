@@ -198,7 +198,7 @@ export function Launch() {
 
         {error && <ErrorLine error={error} />}
         <div className="row">
-          <button className="btn btn-primary btn-wide" disabled={!ready || busy}>{busy ? 'Starting…' : 'Start'}</button>
+          <button className="btn btn-primary btn-wide" disabled={!ready || busy} aria-busy={busy || undefined}>{busy ? 'Starting' : 'Start'}</button>
         </div>
       </form>
     </div>

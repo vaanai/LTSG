@@ -153,7 +153,7 @@ function Peek({ item, now, onClose }: { item: ItemSummary; now: number; onClose:
           placeholder={running(item) ? 'Steer it (goes to whoever is working on it)' : 'Reply (goes to whoever has it)'}
           aria-label={`Reply to #${item.id}`}
         />
-        <button className="btn btn-small" disabled={sending || !reply.trim()}>Send</button>
+        <button className="btn btn-small" disabled={sending || !reply.trim()} aria-busy={sending || undefined}>Send</button>
         <Link className="btn btn-small btn-quiet" to={`/items/${item.id}`}>Open</Link>
       </form>
     </div>

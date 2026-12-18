@@ -117,7 +117,7 @@ export function NewProject({ onDone, intro = true }: { onDone: () => void; intro
         <textarea rows={3} value={f.brief} onChange={set('brief')} placeholder="Turn my voice memos into a weekly plan I actually read. Small, calm, no accounts." />
       </label>
       {error && <ErrorLine error={error} />}
-      <button className="btn btn-primary" disabled={busy || !f.name.trim() || !f.id.trim()}>Create</button>
+      <button className="btn btn-primary" disabled={busy || !f.name.trim() || !f.id.trim()} aria-busy={busy || undefined}>{busy ? 'Creating' : 'Create'}</button>
     </form>
   );
 }
@@ -218,7 +218,7 @@ function TextSetting({ project, field, title, hint, onSaved }: {
       />
       {dirty && (
         <div className="row">
-          <button className="btn btn-primary btn-small" disabled={busy} onClick={async () => { setBusy(true); await save({ [field]: value }, `${title} saved`); setBusy(false); }}>Save</button>
+          <button className="btn btn-primary btn-small" disabled={busy} aria-busy={busy || undefined} onClick={async () => { setBusy(true); await save({ [field]: value }, `${title} saved`); setBusy(false); }}>Save</button>
           <button className="btn btn-quiet btn-small" onClick={() => setValue(project[field])}>Revert</button>
         </div>
       )}

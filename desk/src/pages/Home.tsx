@@ -240,14 +240,17 @@ function DecisionGroup({ g, projectName }: { g: Group; projectName: (id: string 
   const { toast } = useUi();
   const reversible = g.decisions.filter(d => d.risk === 'reversible' && d.default_key);
   const risky = g.decisions.length - reversible.length;
+  const [approving, setApproving] = useState(false);
 
   const approveAll = async () => {
+    if (approving) return;
+    setApproving(true);
     const ids = reversible.map(d => d.id);
     setBoard(b => ({ ...b, needs_you: b.needs_you.filter(d => !ids.includes(d.id)) }));
     try {
       const r = await api.batch(ids);
       toast(`Answered ${plural(r.answered.length, 'card')} with defaults${r.skipped.length ? `, ${r.skipped.length} skipped` : ''}`, 'good');
-    } catch (err) { toast(errorText(err), 'bad'); } finally { refreshBoard(); }
+    } catch (err) { toast(errorText(err), 'bad'); } finally { setApproving(false); refreshBoard(); }
   };
 
   return (
@@ -270,7 +273,7 @@ function DecisionGroup({ g, projectName }: { g: Group; projectName: (id: string 
         ))}
       </ul>
       <div className="row">
-        {reversible.length > 0 && <button className="btn btn-primary" onClick={approveAll}>Approve {reversible.length} with defaults</button>}
+        {reversible.length > 0 && <button className="btn btn-primary" onClick={approveAll} disabled={approving} aria-busy={approving || undefined}>Approve {reversible.length} with defaults</button>}
         <button className="btn" onClick={() => setOpen(o => !o)} aria-expanded={open}>{open ? 'Hide cards' : 'One by one'}</button>
       </div>
       {open && <div className="decisions nested">{g.decisions.map(d => <DecisionCard key={d.id} d={d} projectName={projectName(d.project_id)} row />)}</div>}
