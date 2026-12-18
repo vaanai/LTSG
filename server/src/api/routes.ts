@@ -71,11 +71,11 @@ export function ownerRouter(hq: Hq, engine: EngineApi): Router {
     return {
       item: engine.launch({
         project_id, teammate, kind,
-        model: str(b, 'model', { max: 100 }),
-        effort: str(b, 'effort', { max: 20 }),
-        title: str(b, 'title', { max: 300 }),
+        model: optStr(b, 'model', { max: 100 }),
+        effort: optStr(b, 'effort', { max: 20 }),
+        title: optStr(b, 'title', { max: 300 }),
         body: optStr(b, 'body', { max: 50_000 }) ?? '',
-        attempts: optInt(b, 'attempts', { min: 1, max: 8 }),
+        attempts: optInt(b, 'attempts', { min: 1, max: 4 }),
         review: optBool(b, 'review'),
       }),
     };

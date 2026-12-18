@@ -51,7 +51,7 @@ function fakeEngine(hq: Hq): EngineApi {
       bus.emit({ type: 'item.created', summary: `New: ${item.title}`, item_id: item.id, project_id: item.project_id, actor: opts.actor ?? 'owner' });
       return item;
     },
-    launch: opts => store.createItem({ project_id: opts.project_id, title: opts.title, body: opts.body, teammate: opts.teammate }),
+    launch: opts => store.createItem({ project_id: opts.project_id, title: opts.title ?? opts.body, body: opts.body, teammate: opts.teammate }),
     answer(id, key, note, via) {
       if (key === 'explode') throw new Error('engine says no');
       return store.updateDecision(id, { status: 'answered', answer: key, answer_note: note, answered_via: via, answered_at: new Date().toISOString() });

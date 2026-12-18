@@ -91,9 +91,9 @@ export interface AskOpts {
 export interface LaunchOpts {
   project_id: string;
   teammate: string;
-  model: string;
-  effort: Effort | string;
-  title: string;
+  model?: string;            // defaults to the teammate's default_model
+  effort?: Effort | string;  // defaults to the teammate's default_effort
+  title?: string;            // defaults to the body's first line
   body: string;
   attempts?: number;         // best of N
   review?: boolean;          // force a reviewer

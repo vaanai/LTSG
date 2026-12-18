@@ -466,7 +466,8 @@ export class Engine implements EngineApi {
     if (!t) throw new EngineError(400, `unknown teammate ${o.teammate}`);
     if (!t.enabled) throw new EngineError(409, `${t.name} is switched off in settings`);
     const kind: ItemKind = o.kind ?? 'change';
-    const title = line(o.title || o.body.split('\n')[0], 90);
+    const title = line(o.title?.trim() || o.body.trim().split('\n')[0], 90);
+    if (!title) throw new EngineError(400, 'say what the work is: a title or a brief');
     const plan: PlanX = {
       kind, summary: 'Launched directly.', owner_review: !!o.review,
       pieces: [{ title, teammate: t.id, model: o.model || t.default_model, effort: o.effort || t.default_effort, brief: o.body, done_when: '', risks: [], attempts: Math.max(1, Math.min(4, o.attempts ?? 1)), review: o.review }],

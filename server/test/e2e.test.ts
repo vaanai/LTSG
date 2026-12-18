@@ -271,6 +271,19 @@ test('launch to Duet → Duet picks it up and hands it back through the team too
   assert.match((await item(id)).item.result, /Testers like it/);
 });
 
+test('launch fills in the teammate\'s own model and effort, and refuses empty work', async () => {
+  const bare = await post('/api/launch', { project_id: 'demo', teammate: 'duet', body: 'Look over the onboarding copy\nand say what reads badly', kind: 'research' });
+  assert.equal(bare.status, 200, bare.text);
+  const it = bare.json.item;
+  assert.deepEqual([it.title, it.model, it.effort], ['Look over the onboarding copy', 'opus', 'high']);
+  assert.equal((await post(`/api/items/${it.id}/action`, { action: 'cancel' })).status, 200);
+
+  const empty = await post('/api/launch', { project_id: 'demo', teammate: 'duet', body: '  ' });
+  assert.equal(empty.status, 400);
+  assert.match(empty.json.error, /title or a brief/);
+  assert.equal((await post('/api/launch', { project_id: 'demo', teammate: 'duet', body: 'x', attempts: 9 })).status, 400);
+});
+
 test('Grok Bot reads what needs him in plain text, with its own token only', async () => {
   const cardItem = (await post('/api/launch', { project_id: 'demo', teammate: 'mock', model: 'mock', effort: 'high', title: 'Needs a call', body: 'mock:question', kind: 'research' })).json.item.id as number;
   await waitFor('done', async () => (await stateOf(cardItem)) === 'done');
