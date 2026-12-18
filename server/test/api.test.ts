@@ -44,6 +44,7 @@ function fakeEngine(hq: Hq): EngineApi {
     askOwner: (caller, p) => store.createDecision({ ...p, kind: 'question', asked_by: caller }),
     addNote: (caller, p) => store.addNote({ project_id: p.project_id, item_id: p.item_id ?? null, run_id: null, author: caller, kind: p.kind ?? 'context', body: p.body }),
     wake: (caller, p) => store.getItem(p.item_id)!,
+    updateProjectNotes: (caller, p) => { calls.push({ op: 'updateProjectNotes', caller, args: p }); return store.upsertProject({ id: p.project_id, name: store.getProject(p.project_id)!.name, notes: p.notes }); },
   };
   const engine: EngineApi = {
     ask(text, opts) {
@@ -377,7 +378,7 @@ test('MCP: auth, initialize, tools/list, tools/call', async () => {
 
   const list = await rpc({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
   const names = list.body.result.tools.map((t: { name: string }) => t.name);
-  assert.deepEqual(names, ['board', 'item_context', 'file_item', 'next_work', 'claim', 'handoff', 'ask_owner', 'add_note', 'wake']);
+  assert.deepEqual(names, ['board', 'item_context', 'file_item', 'next_work', 'claim', 'handoff', 'ask_owner', 'add_note', 'update_project_notes', 'wake']);
   for (const t of list.body.result.tools) assert.equal(t.inputSchema.type, 'object');
 
   const board = await rpc({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'board', arguments: { project_id: 'hq' } } });

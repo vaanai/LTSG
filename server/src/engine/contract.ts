@@ -114,6 +114,8 @@ export interface TeamOps {
   askOwner(caller: string, p: { item_id?: number; project_id?: string; question: string; facts?: string; options: { key: string; label: string }[]; default_key?: string; risk?: Risk }): Decision;
   addNote(caller: string, p: { project_id: string; item_id?: number; body: string; kind?: 'lesson' | 'context' }): Note;
   wake(caller: string, p: { item_id: number; teammate?: string; reason: string }): Item;
+  // Replaces a project's short notes (the team's living memory) with a new version.
+  updateProjectNotes(caller: string, p: { project_id: string; notes: string; why: string }): Project;
 }
 
 export interface EngineApi {

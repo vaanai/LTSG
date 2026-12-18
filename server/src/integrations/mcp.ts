@@ -206,6 +206,27 @@ export const TOOLS: Tool[] = [
     }),
   },
   {
+    name: 'update_project_notes',
+    title: 'Keep the project notes current',
+    description:
+      'Replaces a project\'s notes with a new version. The notes are the team\'s living memory of a project: the first thing ' +
+      'the planner and every teammate read before working on it. Keep them short and true: how to run and test it, what is ' +
+      'fragile, what was decided and why, what is in flight. When something you learned changes that picture, rewrite the notes ' +
+      'so they stay right, and drop what is no longer true instead of piling on. Send the whole new text (read the current notes ' +
+      'on the board first). Under 4000 characters; the owner sees each change.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: S.str('Which project.', 64),
+        notes: S.str('The complete new notes, short and current.', 4000),
+        why: S.str('One line on what changed and why.', 500),
+      },
+      required: ['project_id', 'notes', 'why'],
+      additionalProperties: false,
+    },
+    call: (ops, caller, a) => ops.updateProjectNotes(caller, { project_id: a.project_id as string, notes: a.notes as string, why: a.why as string }),
+  },
+  {
     name: 'wake',
     title: 'Wake a teammate',
     description:
@@ -228,7 +249,7 @@ export const TOOLS: Tool[] = [
 
 const INSTRUCTIONS =
   'HQ is the switchboard for a one-person AI company. These tools let you see what the team is doing, pick up and hand off ' +
-  'work, file follow-ups, leave notes, and ask the owner the few things that are truly his call. Use your judgment: decide ' +
+  'work, file follow-ups, leave notes, keep each project\'s short notes current, and ask the owner the few things that are truly his call. Use your judgment: decide ' +
   'what you can, and be honest in handoffs about what is and is not done.';
 
 // ---- argument checks against the schemas above (the subset they use) ----

@@ -512,3 +512,30 @@ test('a teammate that goes quiet raises an alarm, is stopped and tried again, th
     process.env.HQ_MOCK_DELAY_MS = '40';
   }
 });
+
+test('waking a failed item gives it a fresh count, like Retry', async () => {
+  const plan = { kind: 'research' as const, summary: 'x', pieces: [{ title: 'Look again', teammate: 'mock', model: 'mock', effort: 'high', brief: 'mock:question', done_when: '', risks: [] }] };
+  const item = hq.store.createItem({ project_id: 'demo', title: 'Gave up earlier', body: 'mock:question', kind: 'research', state: 'failed', teammate: 'mock', model: 'mock', effort: 'high', failures: 3, plan });
+  hq.store.setKv(`switched:${item.id}`, '1');
+  const woken = engine.ops.wake('duet', { item_id: item.id, reason: 'the fixture it needed is back' });
+  assert.equal(woken.failures, 0, 'the count starts again');
+  assert.equal(hq.store.getKv(`switched:${item.id}`), '');
+  await waitFor('done', () => state(item.id) === 'done');
+  assert.ok(hq.store.listEvents({ item_id: item.id }).some(e => e.type === 'item.woken' && e.actor === 'duet'));
+});
+
+test('a teammate keeps the project notes current through the team tools, and the owner sees it', () => {
+  hq.store.upsertProject({ id: 'demo', name: 'Demo', notes: 'Run tests with npm test.\nThe old API is fragile.' });
+  const p = engine.ops.updateProjectNotes('mock', { project_id: 'demo', notes: 'Run tests with npm test.\nThe fixture DB must be running for the PM tests.', why: 'the old API was removed' });
+  assert.equal(p.notes, 'Run tests with npm test.\nThe fixture DB must be running for the PM tests.');
+  const ev = hq.store.listEvents({ project_id: 'demo', limit: 20 }).find(e => e.type === 'project.notes_updated')!;
+  assert.equal(ev.importance, 'info');
+  assert.equal(ev.actor, 'mock');
+  assert.match(ev.summary, /updated Demo's notes \(\+1 −1 lines; "The fixture DB/);
+  assert.deepEqual(ev.data.removed, ['The old API is fragile.']);
+  assert.throws(() => engine.ops.updateProjectNotes('mock', { project_id: 'demo', notes: 'x'.repeat(4001), why: 'too long' }), /keep them under 4000/);
+  assert.throws(() => engine.ops.updateProjectNotes('mock', { project_id: 'nope', notes: 'x', why: 'y' }), /unknown project/);
+  const before = hq.store.listEvents({ limit: 1000 }).length;
+  engine.ops.updateProjectNotes('mock', { project_id: 'demo', notes: p.notes, why: 'same' });
+  assert.equal(hq.store.listEvents({ limit: 1000 }).length, before, 'no change, no event');
+});

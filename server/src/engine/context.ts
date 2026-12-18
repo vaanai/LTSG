@@ -59,7 +59,7 @@ export function contextPack(p: PackInput): string {
   if (p.reviews.length) s.push(`## What a reviewer said\n${p.reviews.slice(0, 2).map(n => n.body).join('\n\n')}`);
   if (p.ownerNotes.length) s.push(`## His notes on this item (his words)\n${p.ownerNotes.map(n => `- ${n.body}`).join('\n')}`);
   if (p.lessons.length) s.push(`## Lessons the team left for this project\n${p.lessons.slice(0, 8).map(n => `- ${line(n.body, 300)}`).join('\n')}`);
-  if (p.teamTools) s.push('## Team tools\nYou have the HQ team tools (MCP server `hq`): see the board, read any item in full, file follow-ups, leave notes and lessons, and ask him the few things that are his call.');
+  if (p.teamTools) s.push('## Team tools\nYou have the HQ team tools (MCP server `hq`): see the board, read any item in full, file follow-ups, leave notes and lessons, keep the project\'s notes current (`update_project_notes`), and ask him the few things that are his call.');
   if (p.extra) s.push(p.extra);
   s.push('This is a starting map, not the whole picture. Read the repo and decide for yourself. End with the ```handoff block.');
   return s.join('\n\n');

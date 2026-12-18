@@ -1566,6 +1566,22 @@ export class Engine implements EngineApi {
         return n;
       },
 
+      updateProjectNotes: (caller, p) => {
+        const project = this.project(p.project_id);
+        const notes = String(p.notes ?? '').replace(/\r\n/g, '\n').trim();
+        if (notes.length > PROJECT_NOTES_MAX) throw new EngineError(400, `notes are ${notes.length} characters; keep them under ${PROJECT_NOTES_MAX} (short and true: what the next teammate needs first)`);
+        if (notes === project.notes.trim()) return project;
+        const updated = store.upsertProject({ id: project.id, name: project.name, notes });
+        const d = notesDiff(project.notes, notes);
+        const name = teammate(this.hq.settings, caller)?.name ?? caller;
+        this.hq.bus.emit({
+          type: 'project.notes_updated', importance: 'info', actor: caller, project_id: project.id,
+          summary: `${name} updated ${project.name}'s notes (${d.words})${p.why ? `: ${line(p.why, 140)}` : ''}`,
+          data: { why: p.why, added: d.added, removed: d.removed, before: project.notes, after: notes },
+        });
+        return updated;
+      },
+
       wake: (caller, p) => {
         let item = this.item(p.item_id);
         if (p.teammate) {
@@ -1575,7 +1591,18 @@ export class Engine implements EngineApi {
             item = this.set(item.id, { teammate: t.id, model: t.models.includes(item.model ?? '') ? item.model : t.default_model, effort: atLeast(item.effort, t.default_effort) });
           }
         }
-        if (['queued', 'stuck', 'failed', 'unverified'].includes(item.state)) {
+        const busy = this.runner.activeFor(item.id).some(r => r.role !== 'reviewer');
+        if (!busy && ['stuck', 'failed', 'unverified'].includes(item.state)) {
+          // A real fresh chance, the same as his Retry: the count starts again and old cards go.
+          item = this.set(item.id, { failures: 0 });
+          store.setKv(`switched:${item.id}`, '');
+          store.setKv(`stalls:${item.id}`, '0');
+          this.withdrawCards(item.id);
+          if (item.plan && item.teammate && !this.getNext(item.id)) {
+            this.setNext(item.id, { kind: 'retry', body: `${caller} woke this item: ${p.reason}`, role: 'builder', warm: true });
+          }
+        }
+        if (!busy && ['queued', 'stuck', 'failed', 'unverified'].includes(item.state)) {
           if (!item.plan) { this.set(item.id, { state: 'new' }); void this.plan(item.id); }
           else item = this.set(item.id, { state: 'queued' });
         }
@@ -1585,6 +1612,21 @@ export class Engine implements EngineApi {
       },
     };
   }
+}
+
+// Project notes are what the next teammate reads first, so they stay short.
+const PROJECT_NOTES_MAX = 4000;
+
+// A line-level summary of a notes change: which lines came and went.
+export function notesDiff(before: string, after: string): { added: string[]; removed: string[]; words: string } {
+  const lines = (t: string): string[] => t.split('\n').map(l => l.trim()).filter(Boolean);
+  const a = lines(before);
+  const b = lines(after);
+  const added = b.filter(l => !a.includes(l));
+  const removed = a.filter(l => !b.includes(l));
+  const first = added[0] ? `; "${line(added[0], 80)}"` : '';
+  const words = added.length || removed.length ? `+${added.length} −${removed.length} line${added.length + removed.length === 1 ? '' : 's'}${first}` : 'reworded';
+  return { added, removed, words };
 }
 
 // "No change needed" in a handoff, in a few common phrasings.
