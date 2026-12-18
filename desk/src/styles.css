@@ -40,7 +40,7 @@
   --muted: #67656d;
   --border: #e4e0d6;
   --border-strong: #cdc7ba;
-  --accent: #b3641a;
+  --accent: #a65c16;
   --accent-strong: #97520f;
   --accent-bg: #f9ecda;
   --on-accent: #ffffff;
@@ -218,7 +218,7 @@ input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; accent-color:
   padding: .08rem .5rem; border-radius: 999px; white-space: nowrap;
 }
 .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.tone-accent { color: var(--accent); background: var(--accent-bg); }
+.tone-accent { color: var(--accent-strong); background: var(--accent-bg); }
 .tone-blue { color: var(--blue); background: var(--blue-bg); }
 .tone-violet { color: var(--violet); background: var(--violet-bg); }
 .tone-green { color: var(--green); background: var(--green-bg); }
