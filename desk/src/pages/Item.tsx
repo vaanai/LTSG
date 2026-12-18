@@ -87,7 +87,8 @@ export function ItemPage() {
   const wheels = runs.filter(r => r.wheel);
   // Read from this item's own history (oldest first), so it's right even before the stream says anything.
   const flags: ItemFlags = [...events].reverse().reduce((f, e) => foldFlags(f, e), {} as Record<number, ItemFlags>)[item.id] ?? {};
-  const checkEdits = (events.find(e => e.type === 'item.checks_edited') ? checkEditFiles(events.find(e => e.type === 'item.checks_edited')!) : []);
+  const editsEvent = events.find(e => e.type === 'item.checks_edited');  // the newest says it best
+  const checkEdits = editsEvent ? checkEditFiles(editsEvent) : [];
   const held = item.state === 'checking' && (flags.checksHeld ?? heldByLine(item.latest_line));
   const heldEvent = held ? events.find(e => e.type === 'item.waiting' && e.data?.checks_held) : undefined;
 
