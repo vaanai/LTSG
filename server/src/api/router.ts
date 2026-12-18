@@ -161,9 +161,11 @@ export function sendText(res: ServerResponse, status: number, text: string, type
 // caller's mistake (wrong state, unknown id), so they come back as 4xx with
 // their message; programming errors come back as a plain 500.
 export function sendError(res: ServerResponse, err: unknown): void {
-  if (res.headersSent) { res.destroy(); return; }
   const { status, message } = errorInfo(err);
-  if (status >= 500) log('error', 'request failed', err);
+  // Errors thrown on purpose (a 503 for a bridge that isn't set up, a 404) are answers, not bugs.
+  // Only something unexpected gets a stack in the log.
+  if (status >= 500 && !(err instanceof HttpError)) log('error', 'request failed', err);
+  if (res.headersSent) { res.destroy(); return; }
   sendJson(res, status, { error: message });
 }
 

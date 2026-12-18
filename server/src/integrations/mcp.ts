@@ -7,6 +7,7 @@ import type { EngineApi, TeamOps } from '../engine/contract.ts';
 import type { Handoff, Risk } from '../types.ts';
 import { readBody, sendJson, errorInfo, HttpError } from '../api/router.ts';
 import { mcpCaller } from '../api/auth.ts';
+import { log } from '../engine/hq.ts';
 
 const LATEST = '2025-06-18';
 const KNOWN_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -324,6 +325,7 @@ export function handleRpc(engine: EngineApi, caller: string, msg: RpcMessage, ve
         return rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(out ?? null, null, 2) }] });
       } catch (err) {
         const { status, message } = errorInfo(err);
+        if (status >= 500) log('error', `team tool ${tool.name} failed for ${caller}`, err);
         return rpcResult(id, toolError(status >= 500 ? 'the box hit an error doing that; try again or tell the owner' : message));
       }
     }
@@ -380,6 +382,8 @@ export async function handleMcp(
     sendJson(res, 200, out);
   } catch (err) {
     const { status, message } = errorInfo(err);
+    if (status >= 500 && !(err instanceof HttpError)) log('error', 'team tools request failed', err);
+    if (res.headersSent) { res.destroy(); return; }
     sendJson(res, status, rpcError(null, -32000, status >= 500 ? 'internal error' : message));
   }
 }

@@ -2,6 +2,7 @@
 // first that fails. The results are information for the team (and the reason
 // for a retry), with the output tail kept so the next attempt can read it.
 import { spawn } from 'node:child_process';
+import { withoutSecrets } from '../adapters/proc.ts';
 
 export interface CheckResult { cmd: string; ok: boolean; exit: number | null; output_tail: string; seconds: number }
 export interface ChecksOutcome { passed: boolean; results: CheckResult[]; note?: string }
@@ -13,8 +14,9 @@ export function runOne(cmd: string, cwd: string, timeoutMs: number): Promise<Che
   return new Promise(resolveCheck => {
     let out = '';
     let timedOut = false;
-    const env: NodeJS.ProcessEnv = { ...process.env, CI: '1' };
-    for (const k of Object.keys(env)) if (/^(HQ_|GROK|TELEGRAM_|GITHUB_WEBHOOK)/.test(k)) delete env[k];
+    // Checks run code the team wrote, so none of the box's secrets go with them.
+    const env: NodeJS.ProcessEnv = { ...withoutSecrets(process.env), CI: '1' };
+    for (const k of Object.keys(env)) if (/^(HQ_|GROK|TELEGRAM_)/.test(k)) delete env[k];
     const child = spawn('bash', ['-lc', cmd], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const add = (c: Buffer): void => { out += c.toString('utf8'); if (out.length > TAIL * 4) out = out.slice(-TAIL); };
     child.stdout.on('data', add);

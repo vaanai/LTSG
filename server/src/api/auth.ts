@@ -134,7 +134,7 @@ export function checkOwnerToken(hq: Hq, given: string): boolean {
 
 export function requireBot(hq: Hq, req: IncomingMessage): void {
   const token = hq.secrets.grokbotToken;
-  if (!token) throw new HttpError(503, 'GROKBOT_TOKEN is not set');
+  if (!token) throw new HttpError(503, "Grok Bot isn't set up on this box (GROKBOT_TOKEN is not set)");
   const b = bearer(req);
   if (!b || !safeEqual(b, token)) throw new HttpError(401, 'bad token');
 }

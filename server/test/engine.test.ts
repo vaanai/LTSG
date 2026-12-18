@@ -14,7 +14,8 @@ import { Store } from '../src/store/db.ts';
 import { Bus } from '../src/engine/hq.ts';
 import type { Hq } from '../src/engine/hq.ts';
 import { Engine } from '../src/engine/engine.ts';
-import { ClaudeStream, expectedPermissionMode } from '../src/adapters/claude.ts';
+import { ClaudeStream, expectedPermissionMode, claudeLimit } from '../src/adapters/claude.ts';
+import { detectLimit, parseReset, nextClockTime } from '../src/adapters/limits.ts';
 import { createGrokCloudAdapter } from '../src/adapters/grok-cloud.ts';
 import { parsePlan, normalizePlan, heuristicPlan } from '../src/engine/planner.ts';
 import { runChecks } from '../src/engine/checks.ts';
@@ -123,7 +124,9 @@ test('ask → plan card → go → run → checks → merge card → merge → u
   await waitFor('worktree removed', () => !hq.store.getItem(item.id)!.worktree);
 
   engine.itemAction(item.id, 'undo');
+  assert.throws(() => engine.itemAction(item.id, 'undo'), /already being undone/, 'one undo at a time');
   await waitFor('undone', () => state(item.id) === 'undone');
+  assert.throws(() => engine.itemAction(item.id, 'undo'), /already undone/);
   assert.ok(!existsSync(join(repo, 'MOCK_NOTES.md')), 'the revert took the change back out');
   assert.equal(engine.board().numbers.undo_rate, 1);
   const rec = engine.team().record.find(r => r.teammate === 'mock' && r.kind === 'change')!;
@@ -280,7 +283,102 @@ test('an auto-merge project merges after the checks with no card; outside text s
   engine.itemAction(outside.id, 'cancel');
 });
 
+test('a usage limit holds that teammate\'s work until the reset, on the same model; other teammates keep going', async () => {
+  process.env.HQ_MOCK_LIMIT_RESET_MS = '1500';
+  const grok: TeammateConfig = { ...mock, id: 'grok-mock', name: 'Grok practice', vendor: 'xai' };
+  hq.settings.teammates.push(grok);
+  try {
+    const a = engine.launch({ project_id: 'demo', teammate: 'mock', model: 'mock', effort: 'xhigh', title: 'Hits the limit', body: 'mock:limit mock:question', kind: 'research' });
+    await waitFor('held', () => !!hq.store.getKv('limit:mock') && state(a.id) === 'queued');
+    const first = hq.store.listRuns({ item_id: a.id })[0];
+    assert.equal(first.status, 'failed');
+    assert.match(first.error!, /^limit:/);
+    assert.equal(hq.store.getItem(a.id)!.failures, 0, 'a limit is not the teammate\'s failure');
+    assert.match(engine.items({}).find(i => i.id === a.id)!.waiting_on, /limit \(resets /);
+
+    const b = engine.launch({ project_id: 'demo', teammate: 'mock', model: 'mock', effort: 'high', title: 'Also waits', body: 'mock:question', kind: 'research' });
+    const g = engine.launch({ project_id: 'demo', teammate: 'grok-mock', model: 'mock', effort: 'high', title: 'Breadth keeps flowing', body: 'mock:question', kind: 'research' });
+    await waitFor('grok work done', () => state(g.id) === 'done');
+    assert.equal(state(b.id), 'queued', 'held work is not handed to anyone else');
+    assert.equal(hq.store.listRuns({ item_id: b.id }).length, 0);
+
+    const reached = hq.store.listEvents({ limit: 1000 }).filter(e => e.type === 'limit.reached');
+    assert.equal(reached.length, 1, 'one notable event per limit window');
+    assert.equal(reached[0].importance, 'notable');
+    assert.match(reached[0].summary, /limit is reached: \d+ items? waits? until /);
+
+    await waitFor('both finish after the reset', () => state(a.id) === 'done' && state(b.id) === 'done', 10_000);
+    const runs = hq.store.listRuns({ item_id: a.id });
+    assert.equal(runs.length, 2);
+    assert.equal(runs[0].resume_of, runs[1].id, 'picks up in the same session');
+    assert.equal(runs[0].model_requested, 'mock');
+    assert.equal(runs[0].effort_requested, 'xhigh', 'never weaker than asked');
+    assert.equal(hq.store.getKv('limit:mock'), '');
+    assert.ok(hq.store.listEvents({ limit: 1000 }).some(e => e.type === 'limit.reset'));
+    assert.equal(engine.team().record.find(r => r.teammate === 'mock' && r.kind === 'research')!.failed, 0);
+  } finally {
+    hq.settings.teammates = hq.settings.teammates.filter(t => t.id !== 'grok-mock');
+    delete process.env.HQ_MOCK_LIMIT_RESET_MS;
+  }
+});
+
+test('code work for a project whose repo is missing waits, said once, instead of becoming an answer', async () => {
+  hq.store.upsertProject({ id: 'gone', name: 'Gone', repo_path: join(dir, 'no-such-repo'), default_branch: 'main', checks: [], merge: 'owner' });
+  const item = engine.launch({ project_id: 'gone', teammate: 'mock', model: 'mock', effort: 'high', title: 'Change it', body: 'do it' });
+  await waitFor('said', () => hq.store.listEvents({ limit: 1000 }).find(e => e.type === 'project.repo_missing' && e.project_id === 'gone'));
+  await new Promise(r => setTimeout(r, 700));
+  assert.equal(state(item.id), 'queued');
+  assert.equal(hq.store.listRuns({ item_id: item.id }).length, 0);
+  assert.match(engine.items({}).find(i => i.id === item.id)!.waiting_on, /not found at/);
+  assert.equal(hq.store.listEvents({ limit: 1000 }).filter(e => e.type === 'project.repo_missing' && e.project_id === 'gone').length, 1);
+  hq.store.upsertProject({ id: 'gone', name: 'Gone', repo_path: repo });
+  await waitFor('runs once the repo is there', () => openCard(item.id, 'merge'));
+  assert.ok(hq.store.listEvents({ limit: 1000 }).some(e => e.type === 'project.repo_found'));
+  engine.itemAction(item.id, 'cancel');
+});
+
+test('a merge that cannot happen brings its card back instead of leaving the item in review', async () => {
+  sh(repo, 'branch', '-f', 'hq/empty-branch', 'main');
+  const item = hq.store.createItem({ project_id: 'demo', title: 'Nothing new', body: 'x', kind: 'change', state: 'review', teammate: 'mock', branch: 'hq/empty-branch', plan: { kind: 'change', summary: '', pieces: [] } });
+  engine.itemAction(item.id, 'merge');
+  const card = await waitFor('card again', () => openCard(item.id, 'merge'));
+  assert.match(card.facts, /nothing that isn't already on main/);
+  assert.equal(state(item.id), 'review');
+  assert.equal(hq.store.getItem(item.id)!.merge_sha, null);
+  engine.itemAction(item.id, 'stop');
+  assert.equal(openCard(item.id, 'merge'), undefined, 'stopping withdraws its cards');
+  engine.itemAction(item.id, 'cancel');
+});
+
 // ---- pieces on their own ----
+
+test('usage limits are read from what the CLI says, with a reset time when it gives one', () => {
+  const now = Date.parse('2026-12-18T20:00:00Z'); // 12:00 in Los Angeles
+  const epoch = detectLimit('Claude AI usage limit reached|1797631200', { errored: true, now });
+  assert.equal(epoch?.resets_at, new Date(1797631200 * 1000).toISOString());
+  assert.equal(epoch?.parsed, true);
+  const clock = detectLimit("5-hour limit reached ∙ resets 3pm (America/Los_Angeles)", { errored: true, now });
+  assert.equal(clock?.resets_at, '2026-12-18T23:00:00.000Z');
+  assert.equal(parseReset('Try again in 20 minutes', 'UTC', now), now + 20 * 60_000);
+  assert.equal(parseReset('resets at 2026-12-19T01:00:00Z', 'UTC', now), Date.parse('2026-12-19T01:00:00Z'));
+  assert.equal(nextClockTime(9, 0, 'America/Los_Angeles', now), Date.parse('2026-12-19T17:00:00Z'), 'a time already past is tomorrow');
+  const guess = detectLimit('API Error: 429 rate_limit_error', { errored: true, now });
+  assert.equal(guess?.parsed, false);
+  assert.equal(guess?.resets_at, new Date(now + 3600_000).toISOString(), 'no time given: an hour');
+  assert.equal(detectLimit('API Error: 429 rate_limit_error', { errored: false, now }), null, 'weak words only count on an error');
+  assert.equal(detectLimit('Added rate limiting to the API.\n```handoff\n{"did":"x"}\n```', { errored: false, now }), null);
+  assert.equal(detectLimit('Something else broke', { errored: true, now }), null);
+
+  const s = new ClaudeStream('opus', 'high', 'default');
+  s.push(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', model: 'claude-opus-5-5', permissionMode: 'default', mcp_servers: [] }));
+  const soon = Math.floor(Date.now() / 1000) + 3600;
+  s.push(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: soon } }));
+  s.push(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: "You've hit your limit", session_id: 's', permission_denials: [] }));
+  assert.equal(claudeLimit(s, { code: 1, stderrTail: '' })?.resets_at, new Date(soon * 1000).toISOString());
+  const ok = new ClaudeStream('opus', 'high', 'default');
+  ok.push(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'Done. We now handle the usage limit reached case.\n```handoff\n{"did":"x"}\n```', session_id: 's', permission_denials: [] }));
+  assert.equal(claudeLimit(ok, { code: 0, stderrTail: '' }), null, 'a finished run that talks about limits is not a limit');
+});
 
 test('Claude stream parser reads init, tool use and a result with refusals', () => {
   const s = new ClaudeStream('opus', 'xhigh', expectedPermissionMode(['--dangerously-skip-permissions']));
@@ -379,8 +477,12 @@ test('after a restart, runs left running are marked failed and their items conti
   engine.stop();
   const item = hq.store.createItem({ project_id: 'demo', title: 'Interrupted', body: 'mock:question', kind: 'research', state: 'running', teammate: 'mock', model: 'mock', effort: 'high', session_ref: 'mock-interrupted', plan: { kind: 'research', summary: '', pieces: [] } });
   const old = hq.store.createRun({ item_id: item.id, project_id: 'demo', teammate: 'mock', role: 'researcher', adapter: 'mock', model_requested: 'mock', effort_requested: 'high', status: 'running', session_id: 'mock-interrupted' });
+  sh(repo, 'branch', '-f', 'hq/rescued', 'main');
+  const orphan = hq.store.createItem({ project_id: 'demo', title: 'Merge was in flight', body: 'x', kind: 'change', state: 'review', teammate: 'mock', branch: 'hq/rescued', plan: { kind: 'change', summary: '', pieces: [] } });
   engine = new Engine(hq, { tickMs: 100 });
   engine.start();
+  assert.ok(openCard(orphan.id, 'merge'), 'an item left in review with no card gets its card back');
+  engine.itemAction(orphan.id, 'cancel');
   assert.equal(hq.store.getRun(old.id)!.status, 'failed');
   assert.equal(hq.store.getRun(old.id)!.error, 'box restarted');
   await waitFor('done', () => state(item.id) === 'done');

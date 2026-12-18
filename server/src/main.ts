@@ -199,7 +199,19 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => void shutdown(0, 'SIGINT'));
 }
 
+// A promise someone forgot to catch is a bug to fix, not a reason to drop every
+// running teammate: log it loudly and keep serving. A thrown exception that
+// nothing caught may have left state half-changed, so the box restarts cleanly.
+function guardProcess(): void {
+  process.on('unhandledRejection', reason => log('error', 'a promise failed with nobody listening (kept running)', reason));
+  process.on('uncaughtException', err => {
+    log('error', 'uncaught exception; restarting cleanly', err);
+    requestRestart('uncaught exception');
+  });
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  guardProcess();
   main().catch(err => {
     log('error', 'the box could not start', err);
     process.exit(1);

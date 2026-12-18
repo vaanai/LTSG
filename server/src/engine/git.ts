@@ -4,14 +4,18 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, symlinkSync, readFileSync, appendFileSync, lstatSync } from 'node:fs';
 import { join, dirname, resolve, isAbsolute } from 'node:path';
+import { withoutSecrets } from '../adapters/proc.ts';
 
 export interface GitOut { ok: boolean; stdout: string; stderr: string; code: number }
 
 const IDENTITY = ['-c', 'user.name=HQ', '-c', 'user.email=hq@localhost'];
+// Repo hooks are code the team can write, so git gets no box secrets except the
+// one a credential helper may need to push.
+const gitEnv = (): NodeJS.ProcessEnv => ({ ...withoutSecrets(process.env, ['GITHUB_TOKEN']), GIT_TERMINAL_PROMPT: '0' });
 
 export function git(cwd: string, args: string[], timeoutMs = 120_000): Promise<GitOut> {
   return new Promise(res => {
-    execFile('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
+    execFile('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, env: gitEnv() }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
       res({ ok: !err, stdout: String(stdout), stderr: String(stderr || (err && !stderr ? err.message : '')), code });
     });
@@ -21,7 +25,7 @@ export function git(cwd: string, args: string[], timeoutMs = 120_000): Promise<G
 // Reads only, for the desk's synchronous views (diffstat, patch).
 export function gitSync(cwd: string, args: string[]): string | null {
   try {
-    return execFileSync('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000 });
+    return execFileSync('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000, env: gitEnv() });
   } catch { return null; }
 }
 
