@@ -713,7 +713,10 @@ p.status-help.status-failed, p.status-help.status-timeout { color: var(--red); }
 .secret-dot.on { background: var(--green); border-color: var(--green); }
 
 /* ---------- login ---------- */
-.login { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 1rem; }
+.login {
+  min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 1rem;
+  background: radial-gradient(ellipse 60% 45% at 50% 28%, color-mix(in srgb, var(--accent-bg) 85%, transparent), transparent 70%);
+}
 .login-panel { width: 100%; max-width: 380px; text-align: center; }
 .login-panel .field { text-align: left; margin-top: 1.2rem; }
 .login-mark { color: var(--accent); display: flex; justify-content: center; margin-bottom: .5rem; }
