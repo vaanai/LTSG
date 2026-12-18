@@ -142,6 +142,11 @@ export async function removeWorktree(repo: string, path: string | null): Promise
   });
 }
 
+// Through the repo's queue, so it never races a worktree being made or a merge.
+export function deleteBranch(repo: string, branch: string): Promise<GitOut> {
+  return withRepo(repo, () => git(repo, ['branch', '-D', branch]));
+}
+
 // Commits anything the teammate left uncommitted, so finished work is never lost.
 export async function commitLeftovers(wt: string, message: string): Promise<boolean> {
   const status = await git(wt, ['status', '--porcelain']);

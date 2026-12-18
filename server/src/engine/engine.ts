@@ -661,7 +661,7 @@ export class Engine implements EngineApi {
       this.cancelReasons.delete(run.id);
       m.state = 'lost';
       await git.removeWorktree(project.repo_path!, m.worktree);
-      if (this.item(group.itemId).branch !== m.branch) await git.git(project.repo_path!, ['branch', '-D', m.branch]);
+      if (this.item(group.itemId).branch !== m.branch) await git.deleteBranch(project.repo_path!, m.branch);
       return true;
     };
     if (await lost()) return;
@@ -695,7 +695,7 @@ export class Engine implements EngineApi {
       // Finished losers are removed here; ones still running or finishing clean themselves up.
       for (const m of group.members) if (m !== win && m.state !== 'running') {
         await git.removeWorktree(project.repo_path!, m.worktree);
-        await git.git(project.repo_path!, ['branch', '-D', m.branch]);
+        await git.deleteBranch(project.repo_path!, m.branch);
       }
       this.groups.delete(group.itemId);
       const won = this.set(item.id, { teammate: win.teammate, model: win.model, effort: win.effort, branch: win.branch, worktree: win.worktree, session_ref: win.run?.session_id ?? null, state: 'checking' });
@@ -710,7 +710,7 @@ export class Engine implements EngineApi {
       const keep = group.members.find(m => m.run?.session_id) ?? group.members[0];
       for (const m of group.members) if (m !== keep) {
         await git.removeWorktree(project.repo_path!, m.worktree);
-        await git.git(project.repo_path!, ['branch', '-D', m.branch]);
+        await git.deleteBranch(project.repo_path!, m.branch);
       }
       const it = this.set(item.id, { teammate: keep.teammate, model: keep.model, effort: keep.effort, branch: keep.branch, worktree: keep.worktree, session_ref: keep.run?.session_id ?? null });
       // Every attempt stopped at a usage limit: nobody's work failed, it waits for the reset.
@@ -814,7 +814,7 @@ export class Engine implements EngineApi {
         item = this.set(item.id, { state: 'done', result: h.did });
         this.emit(item, 'item.answered', `#${item.id} needed no change: ${line(h.did, 160)}`, 'notable', {}, run.teammate, run.id);
         await git.removeWorktree(project.repo_path!, worktree);
-        await git.git(project.repo_path!, ['branch', '-D', branch]);
+        await git.deleteBranch(project.repo_path!, branch);
         this.set(item.id, { worktree: null });
         this.updateParent(item.parent_id);
         return;
