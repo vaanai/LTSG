@@ -87,8 +87,7 @@ export function ownerRouter(hq: Hq, engine: EngineApi): Router {
     const states = state ? state.split(',').filter(s => ITEM_STATES.includes(s)) : undefined;
     if (state && !states?.length) throw new HttpError(400, 'unknown state');
     const limit = queryInt(ctx.query, 'limit', 100, 1, 500);
-    const items = store.listItems({ project_id, states, limit });
-    return { items: summarize(hq, engine, items) };
+    return { items: engine.items({ project_id, states, limit }) };
   });
 
   r.get('/api/items/:id', ctx => engine.itemDetail(idParam(ctx)));

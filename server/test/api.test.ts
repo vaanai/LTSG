@@ -19,6 +19,7 @@ import { createServer, seedProjects } from '../src/main.ts';
 import { startGrokbot } from '../src/integrations/grokbot.ts';
 import { startAlarms } from '../src/integrations/alarm.ts';
 import { sseOptions } from '../src/api/sse.ts';
+import { summarize } from '../src/api/routes.ts';
 
 const OWNER = 'owner-secret-token';
 const BOT = 'grokbot-secret-token';
@@ -59,6 +60,7 @@ function fakeEngine(hq: Hq): EngineApi {
       if (action === 'undo') return store.updateItem(id, { state: 'undone' });
       return store.getItem(id)!;
     },
+    items(f) { return summarize(hq, engine, store.listItems(f)); },
     board(): Board {
       return {
         needs_you: store.listDecisions({ status: 'open' }), moving: [], waiting: [], stuck: [], done_today: [],
