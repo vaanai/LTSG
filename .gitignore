@@ -4,3 +4,5 @@ desk/dist/
 data/
 .env
 *.log
+# the live settings stay on the box; config/hq.settings.example.json is the shared one
+hq.settings.json

@@ -1,5 +1,5 @@
 {
-  "$comment": "Copy to hq.settings.json and edit. Numbers and choices only: secrets go in .env (see .env.example). Every value here is a starting point the team can propose changing.",
+  "$comment": "Copy to hq.settings.json in the box's folder (or point HQ_SETTINGS at it) and edit, then restart the box. Numbers and choices only: secrets go in .env (see .env.example). Every value here is a starting point. Teammates also take optional permission_args, args, pass_env and agent_url (explained in server/src/config.ts). Projects here are added on first start; after that, edits made on the desk win, and a setting changed here only reaches a field nobody changed on the desk.",
   "owner_name": "Vaan",
   "timezone": "America/Los_Angeles",
   "port": 7420,
@@ -10,6 +10,7 @@
   "reviewer": { "teammate": "claude", "model": "sonnet", "effort": "high", "money_model": "opus", "money_effort": "xhigh" },
   "plan_autostart_seconds": 120,
   "merge_card_timeout_minutes": 0,
+  "question_timeout_minutes": 30,
   "stall_minutes": 20,
   "run_wall_clock_minutes": 180,
   "max_concurrent_runs": 6,

@@ -17,7 +17,7 @@ import type {
 import type { RunResult } from '../adapters/types.ts';
 import { isLimitError, clockWords } from '../adapters/limits.ts';
 import type { LimitHit } from '../adapters/limits.ts';
-import type { TeammateConfig } from '../config.ts';
+import type { TeammateConfig, Settings } from '../config.ts';
 import { heldUntil, limitOwner, repoMissing, codeKind } from './holds.ts';
 import type { AdapterDeps } from '../adapters/index.ts';
 import { requestRestart } from '../lifecycle.ts';
@@ -1594,8 +1594,8 @@ function stripBlocks(text: string): string {
   return text.replace(/```(handoff|plan|verdict)[\s\S]*?```/g, '').trim();
 }
 
-function questionTimeoutMs(settings: unknown): number {
-  const m = Number((settings as { question_timeout_minutes?: number }).question_timeout_minutes ?? 30);
+function questionTimeoutMs(settings: Settings): number {
+  const m = Number(settings.question_timeout_minutes ?? 30);
   return (Number.isFinite(m) && m > 0 ? m : 30) * 60_000;
 }
 

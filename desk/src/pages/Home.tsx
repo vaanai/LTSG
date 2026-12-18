@@ -126,7 +126,7 @@ function ControlBanner({ board }: { board: Board }) {
   return (
     <div className={`banner ${board.paused ? 'banner-stop' : 'banner-quiet'}`} role="status">
       {board.paused
-        ? <span><b>Everything is paused.</b> Nothing new starts; anything that protects money keeps running.</span>
+        ? <span><b>Everything is paused.</b> Nothing new starts; runs already going finish.</span>
         : <span><b>Quiet.</b> Grok Bot holds anything non-urgent; alarms still come through.</span>}
       <span className="push row">
         {board.paused && <button className="btn btn-primary" onClick={() => run('resume')}>Resume</button>}

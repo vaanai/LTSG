@@ -131,22 +131,49 @@ function statOrNull(p: string): ReturnType<typeof statSync> | null {
 
 type SeedProject = Partial<Project> & { id: string; name: string };
 
-// Adds projects from settings. For ones that already exist, only empty fields
-// are filled, so nothing the owner or the team changed is overwritten.
+const SEEDABLE: (keyof Project)[] = ['name', 'repo_path', 'remote', 'default_branch', 'checks', 'merge', 'brief', 'notes', 'paused'];
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const unset = (v: unknown): boolean => v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
+
+// Adds projects listed in settings. The desk (and the team) own a project once it
+// exists, so seeding never undoes their edits. The box remembers what settings
+// last said for each field ("seed:project:<id>"):
+//   - a new project is created from settings;
+//   - a field settings never gave before is filled only while it's still unset;
+//   - a field settings changed since last time is updated only if nobody changed
+//     it on the desk since (it still holds what settings last put there);
+//   - anything changed or cleared on the desk stays as it is.
 export function seedProjects(hq: Hq): void {
-  const list = (hq.settings as unknown as { projects?: unknown }).projects;
+  const list = hq.settings.projects;
   if (!Array.isArray(list)) return;
   for (const raw of list as SeedProject[]) {
     if (!raw || typeof raw.id !== 'string' || typeof raw.name !== 'string') { log('warn', 'skipping a project in settings without id and name'); continue; }
+    const given: Partial<Record<keyof Project, unknown>> = {};
+    for (const k of SEEDABLE) if (raw[k] !== undefined) given[k] = raw[k];
+    const key = `seed:project:${raw.id}`;
     const existing = hq.store.getProject(raw.id);
-    if (!existing) { hq.store.upsertProject(raw); continue; }
-    const patch: Partial<Project> = {};
-    for (const [k, v] of Object.entries(raw) as [keyof Project, unknown][]) {
-      const cur = existing[k];
-      const empty = cur === null || cur === undefined || cur === '' || (Array.isArray(cur) && cur.length === 0);
-      if (empty && v !== undefined && v !== null) (patch as Record<string, unknown>)[k] = v;
+    if (!existing) {
+      hq.store.upsertProject({ ...(given as Partial<Project>), id: raw.id, name: raw.name });
+      hq.store.setKv(key, JSON.stringify(given));
+      continue;
     }
-    if (Object.keys(patch).length) hq.store.upsertProject({ ...patch, id: existing.id, name: existing.name });
+    let last: Partial<Record<keyof Project, unknown>> = {};
+    try { last = JSON.parse(hq.store.getKv(key) || '{}'); } catch { last = {}; }
+    const patch: Partial<Record<keyof Project, unknown>> = {};
+    const remembered: Partial<Record<keyof Project, unknown>> = { ...last };
+    for (const [k, v] of Object.entries(given) as [keyof Project, unknown][]) {
+      const cur = existing[k];
+      if (!(k in last)) {
+        // Settings never gave this field before: fill it only if nobody has.
+        if (unset(cur) && !unset(v)) patch[k] = v;
+        remembered[k] = v;
+      } else if (!same(v, last[k])) {
+        // Settings changed this field: take the new value unless the desk changed it since.
+        if (same(cur, last[k])) { patch[k] = v; remembered[k] = v; }
+      }
+    }
+    if (Object.keys(patch).length) hq.store.upsertProject({ ...(patch as Partial<Project>), id: existing.id, name: (patch.name as string | undefined) ?? existing.name });
+    hq.store.setKv(key, JSON.stringify(remembered));
   }
 }
 

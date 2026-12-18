@@ -3,6 +3,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Project } from './types.ts';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -46,6 +47,7 @@ export interface Settings {
   reviewer: { teammate: string; model: string; effort: string; money_model: string; money_effort: string };
   plan_autostart_seconds: number;     // a reversible plan starts on its own after this long unless you answer
   merge_card_timeout_minutes: number; // a reversible merge card merges on its own after this (0 = never)
+  question_timeout_minutes: number;   // a teammate's reversible question with a default answers itself after this
   stall_minutes: number;              // no output for this long = teammate has gone quiet
   run_wall_clock_minutes: number;     // runaway guard only, never a quality limit
   max_concurrent_runs: number;
@@ -53,8 +55,12 @@ export interface Settings {
   owner_present_minutes: number;      // desk seen within this long = owner is "at the desk"
   grokbot: { enabled: boolean; min_importance: 'notable' | 'needs_owner' | 'alarm' };
   alarm: { telegram: boolean; heartbeat_minutes: number };
-  github: { enabled: boolean };
+  // bot_login: the GitHub login the box's pushes show as (optional; the box also remembers what it pushed).
+  // label: issues with this label become work. repos: "owner/name" -> project id when the remote doesn't say.
+  github: { enabled: boolean; bot_login?: string; label?: string; repos?: Record<string, string> };
   teammates: TeammateConfig[];
+  // Projects added on first start. After that the desk owns them (see seedProjects in main.ts).
+  projects?: (Partial<Project> & { id: string; name: string })[];
 }
 
 export interface Secrets {
@@ -103,6 +109,7 @@ export const DEFAULT_SETTINGS: Settings = {
   reviewer: { teammate: 'claude', model: 'sonnet', effort: 'high', money_model: 'opus', money_effort: 'xhigh' },
   plan_autostart_seconds: 120,
   merge_card_timeout_minutes: 0,
+  question_timeout_minutes: 30,
   stall_minutes: 20,
   run_wall_clock_minutes: 180,
   max_concurrent_runs: 6,
@@ -110,7 +117,7 @@ export const DEFAULT_SETTINGS: Settings = {
   owner_present_minutes: 5,
   grokbot: { enabled: true, min_importance: 'notable' },
   alarm: { telegram: true, heartbeat_minutes: 10 },
-  github: { enabled: false },
+  github: { enabled: false, bot_login: '', label: 'hq', repos: {} },
   teammates: [],
 };
 

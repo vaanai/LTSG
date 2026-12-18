@@ -1,5 +1,6 @@
 // Settings: read-only view of how the box is set up and which secrets are set.
-// Changes go in config/hq.settings.json and .env on the box.
+// Changes go in hq.settings.json (in the box's folder, or the file HQ_SETTINGS
+// names) and .env on the box.
 import { useState } from 'react';
 import { api, errorText } from '../api/client';
 import { Loading, Section } from '../components/bits';
@@ -45,7 +46,7 @@ export function Settings() {
             )}
         </div>
         <p className="row"><button className="btn btn-quiet btn-small" onClick={async () => { try { await api.logout(); } finally { location.assign('/login'); } }}>Sign out of the desk</button></p>
-        <p className="muted small">Pause stops new work; anything that protects money keeps running. Quiet has Grok Bot hold anything non-urgent.</p>
+        <p className="muted small">Pause stops anything new from starting; runs already going finish. Quiet has Grok Bot hold anything non-urgent.</p>
       </Section>
 
       <Section title="Secrets" right={<span className="muted small">values are never shown</span>}>
@@ -84,7 +85,7 @@ export function Settings() {
             <div key={k} className="kv-row"><dt className="mono">{k}</dt><dd className="mono small">{fmt(v)}</dd></div>
           ))}
         </dl>
-        <p className="muted small">To change any of this, edit <code>config/hq.settings.json</code> on the box and restart it. The team can propose changes as cards.</p>
+        <p className="muted small">To change any of this, edit <code>hq.settings.json</code> in the box's folder (or the file <code>HQ_SETTINGS</code> points to) and restart the box. <code>config/hq.settings.example.json</code> explains every setting.</p>
       </Section>
     </div>
   );

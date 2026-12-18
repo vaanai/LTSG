@@ -241,6 +241,35 @@ test('projects: settings seed, create, patch', async () => {
   assert.equal(hq.store.getProject('hq')!.brief, 'the team edited this');
 });
 
+test('seeding from settings never undoes what was changed on the desk', async () => {
+  const saved = hq.settings.projects;
+  try {
+    hq.settings.projects = [{ id: 'seedy', name: 'Seedy', brief: 'first brief', checks: ['npm test'], default_branch: 'main' }];
+    seedProjects(hq);
+    assert.deepEqual(hq.store.getProject('seedy')!.checks, ['npm test']);
+    // The owner clears the checks and edits the brief on the desk.
+    assert.equal((await call('PATCH', '/api/projects/seedy', { checks: [], brief: 'desk brief' })).status, 200);
+    seedProjects(hq);
+    assert.deepEqual(hq.store.getProject('seedy')!.checks, [], 'a field cleared on the desk stays cleared');
+    assert.equal(hq.store.getProject('seedy')!.brief, 'desk brief');
+    // Later the settings file changes: untouched fields follow it, edited ones don't, new ones fill only if unset.
+    hq.settings.projects = [{ id: 'seedy', name: 'Seedy', brief: 'second brief', checks: ['npm run all'], default_branch: 'trunk', notes: 'from settings', remote: 'origin' }];
+    hq.store.upsertProject({ id: 'seedy', name: 'Seedy', remote: 'upstream' });
+    seedProjects(hq);
+    const p = hq.store.getProject('seedy')!;
+    assert.equal(p.default_branch, 'trunk', 'a field nobody changed follows the settings file');
+    assert.equal(p.brief, 'desk brief');
+    assert.deepEqual(p.checks, []);
+    assert.equal(p.notes, 'from settings', 'a new field fills while unset');
+    assert.equal(p.remote, 'upstream', 'a new field never replaces a value set on the desk');
+    seedProjects(hq);
+    assert.equal(hq.store.getProject('seedy')!.remote, 'upstream', 'and stays that way on the next start');
+  } finally {
+    hq.settings.projects = saved;
+    hq.store.db.prepare('DELETE FROM projects WHERE id = ?').run('seedy');
+  }
+});
+
 test('presence moves "last visit" only after a real break', async () => {
   const old = new Date(Date.now() - 2 * 3600_000).toISOString();
   hq.store.setKv('owner_seen_at', old);

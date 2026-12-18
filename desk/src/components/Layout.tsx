@@ -24,7 +24,7 @@ export function usePauseToggle(): () => Promise<void> {
     try {
       const r = await api.control(action);
       setBoard(b => ({ ...b, paused: r.paused }));
-      if (r.paused) toast('Everything is paused. Anything that protects money keeps running.', 'good', { label: 'Resume', run: () => { void run('resume'); } }, { key: 'pause' });
+      if (r.paused) toast('Everything is paused. Nothing new starts; runs already going finish.', 'good', { label: 'Resume', run: () => { void run('resume'); } }, { key: 'pause' });
       else toast('Resumed. Work picks up where it left off.', 'good', { label: 'Pause again', run: () => { void run('pause'); } }, { key: 'pause' });
     } catch (err) {
       toast(errorText(err), 'bad');

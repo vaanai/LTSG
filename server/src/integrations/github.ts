@@ -6,13 +6,14 @@ import { execFileSync } from 'node:child_process';
 import type { Hq } from '../engine/hq.ts';
 import type { EngineApi } from '../engine/contract.ts';
 import type { Project } from '../types.ts';
+import type { Settings } from '../config.ts';
 import { Router, HttpError } from '../api/router.ts';
 import type { Ctx } from '../api/router.ts';
 import { safeEqual } from '../api/auth.ts';
 
 type Obj = Record<string, any>; // GitHub payloads are big and loose; read them defensively
 
-interface GithubSettings { enabled: boolean; bot_login?: string; repos?: Record<string, string>; label?: string }
+type GithubSettings = Settings['github'];
 
 export function verifySignature(secret: string, raw: Buffer, header: string | undefined): boolean {
   if (!header || !header.startsWith('sha256=')) return false;
@@ -27,7 +28,7 @@ export function githubRouter(hq: Hq, engine: EngineApi): Router {
 }
 
 function handle(hq: Hq, engine: EngineApi, ctx: Ctx): unknown {
-  const gh = hq.settings.github as GithubSettings;
+  const gh: GithubSettings = hq.settings.github;
   if (!gh.enabled) throw new HttpError(404, 'GitHub hooks are off');
   const secret = hq.secrets.githubWebhookSecret;
   if (!secret) throw new HttpError(503, 'GITHUB_WEBHOOK_SECRET is not set');
@@ -136,7 +137,7 @@ function remoteUrl(p: Project): string | null {
 
 export function projectForRepo(hq: Hq, fullName: string): string | null {
   if (!fullName) return null;
-  const mapped = (hq.settings.github as GithubSettings).repos?.[fullName];
+  const mapped = hq.settings.github.repos?.[fullName];
   if (mapped && hq.store.getProject(mapped)) return mapped;
   const esc = fullName.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const re = new RegExp(`[/:]${esc}(\\.git)?/?$`);
