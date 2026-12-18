@@ -3,6 +3,7 @@
 // a result with proof of what actually ran.
 import type { Item, Project, Run, RanAs, Handoff, RunStatus, Wheel } from '../types.ts';
 import type { TeammateConfig } from '../config.ts';
+import type { LimitHit } from './limits.ts';
 
 export interface StartOpts {
   run: Run;
@@ -42,6 +43,9 @@ export interface RunResult {
   wheel: Wheel | null;
   // Cloud teammates push their work to a branch on the remote; the box fetches it into the worktree.
   remote_branch?: string | null;
+  // Set when the run stopped at a usage or rate limit (status 'failed', error starting "limit:").
+  // The work waits for the reset on the same teammate and model; it isn't the teammate's failure.
+  limit?: LimitHit | null;
 }
 
 export interface RunHandle {

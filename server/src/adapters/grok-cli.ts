@@ -5,7 +5,7 @@
 import type { Adapter, StartOpts, Progress, RunResult, RunHandle } from './types.ts';
 import { parseHandoff } from './types.ts';
 import type { RanAs } from '../types.ts';
-import { runProc, teammateEnv, oneLine, describeInput, modelMatches } from './proc.ts';
+import { runProc, teammateEnv, oneLine, describeInput, modelMatches, shellQuote } from './proc.ts';
 
 export const DEFAULT_GROK_PERMISSION_ARGS = ['--always-approve'];
 export const GROK_UNVERIFIED = 'Grok CLI output format not yet verified on a live run';
@@ -117,7 +117,7 @@ export const grokCliAdapter: Adapter = {
         status: 'failed', session_id: stream.sessionId ?? o.resumeSessionId ?? null, ran_as: stream.ranAs(),
         cost_usd: stream.cost, turns: stream.turns, denials: stream.denials, result_text: text,
         handoff: parseHandoff(text), error: null,
-        wheel: { kind: 'command', label: 'Open the run log', value: `less ${o.logPath}` },
+        wheel: { kind: 'command', label: 'Open the run log', value: `less ${shellQuote(o.logPath)}` },
       };
       if (out.spawnError) return { ...base, error: `Could not start ${t.bin ?? 'grok'}: ${out.spawnError}` };
       if (out.cancelled) return { ...base, status: 'cancelled', error: 'stopped by the box' };

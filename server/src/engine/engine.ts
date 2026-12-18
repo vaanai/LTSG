@@ -15,6 +15,10 @@ import type {
   EngineApi, AskOpts, LaunchOpts, ItemAction, ControlAction, Board, ItemSummary, ItemDetail, TeamView, SinceView, TeamOps,
 } from './contract.ts';
 import type { RunResult } from '../adapters/types.ts';
+import { isLimitError, clockWords } from '../adapters/limits.ts';
+import type { LimitHit } from '../adapters/limits.ts';
+import type { TeammateConfig } from '../config.ts';
+import { heldUntil, limitOwner, repoMissing, codeKind } from './holds.ts';
 import type { AdapterDeps } from '../adapters/index.ts';
 import { requestRestart } from '../lifecycle.ts';
 import { Runner } from './runner.ts';
@@ -37,7 +41,7 @@ const WAITING_LONG_MS = 24 * 3600_000;
 const ACTIVE_STATES = ['new', 'planning', 'waiting_owner', 'queued', 'running', 'checking', 'review', 'stuck', 'unverified'];
 
 // What to say to a teammate when its item starts again.
-type NextKind = 'checks' | 'owner' | 'answer' | 'restart' | 'stall' | 'conflict' | 'denied' | 'retry';
+type NextKind = 'checks' | 'owner' | 'answer' | 'restart' | 'stall' | 'conflict' | 'denied' | 'retry' | 'limit';
 interface Next {
   kind: NextKind;
   body: string;
@@ -74,6 +78,9 @@ export class Engine implements EngineApi {
   private cancelReasons = new Map<number, 'stall' | 'owner' | 'lost' | 'checks'>();
   private quietAlarmed = new Set<number>();
   private cardTimers = new Map<number, NodeJS.Timeout>();
+  private limitTimers = new Map<string, NodeJS.Timeout>();
+  private merging = new Set<number>();           // items with a merge in flight
+  private undoing = new Set<number>();           // items with an undo in flight
   private unsubscribe: (() => void) | null = null;
   ops: TeamOps;
 
@@ -82,6 +89,7 @@ export class Engine implements EngineApi {
     this.opts = opts;
     this.runner = new Runner(hq, { secrets: hq.secrets, ...opts.adapters });
     this.views = new Views(hq, { activeRuns: () => this.runner.activeRuns(), latestLine: id => this.runner.latestLine(id) });
+    this.runner.onLimit = (t, hit) => this.noteLimit(t, hit);
     this.ops = this.makeOps();
   }
 
@@ -89,11 +97,13 @@ export class Engine implements EngineApi {
 
   start(): void {
     this.stopping = false;
-    this.recover();
+    // A problem picking up old work is reported, never a reason not to start.
+    try { this.recover(); } catch (err) { this.boxProblem(null, 'picking up work from before the restart', err); }
     this.unsubscribe = this.hq.bus.on(e => this.onEvent(e));
     this.timer = setInterval(() => this.tick(), this.opts.tickMs ?? TICK_MS);
     this.timer.unref();
     for (const d of this.hq.store.listDecisions({ status: 'open', limit: 1000 })) this.armCardTimer(d);
+    for (const t of this.hq.settings.teammates) { const until = heldUntil(this.hq, t.id); if (until) this.armLimitTimer(t.id, until); }
     this.tick();
   }
 
@@ -104,6 +114,8 @@ export class Engine implements EngineApi {
     this.unsubscribe?.();
     for (const t of this.cardTimers.values()) clearTimeout(t);
     this.cardTimers.clear();
+    for (const t of this.limitTimers.values()) clearTimeout(t);
+    this.limitTimers.clear();
     // Stop child processes; the next start() picks their items up again.
     this.runner.cancelAll();
   }
@@ -131,17 +143,25 @@ export class Engine implements EngineApi {
       this.emit(item, 'item.requeued', `#${item.id} picks up again after the box restarted`, 'info');
     }
     if (left.length) log('info', `recovered ${left.length} run(s) from before the restart`);
+    this.rescue(0);
   }
 
   private tick(): void {
     if (this.stopping) return;
-    try {
-      this.expireCards();
-      this.heartbeat();
-      this.waitingLong();
-      this.planWaiting();
-      this.dispatch();
-    } catch (err) { log('error', 'engine tick failed', err); }
+    // Each step on its own, so one problem doesn't stop the rest of the loop.
+    const steps: [string, () => void][] = [
+      ['cards', () => this.expireCards()],
+      ['limits', () => this.clearLimits()],
+      ['repos', () => this.checkRepos()],
+      ['heartbeat', () => this.heartbeat()],
+      ['waiting', () => this.waitingLong()],
+      ['rescue', () => this.rescue()],
+      ['planning', () => this.planWaiting()],
+      ['dispatch', () => this.dispatch()],
+    ];
+    for (const [name, fn] of steps) {
+      try { fn(); } catch (err) { log('error', `engine tick (${name}) failed`, err); }
+    }
   }
 
   private kick(): void {
@@ -298,15 +318,20 @@ export class Engine implements EngineApi {
   }
 
   // Starts a planner run, or plans by heuristic when no planner can run.
+  // Never rejects: everything that can go wrong is reported on the item.
   private async plan(itemId: number): Promise<void> {
     if (this.planning.has(itemId) || this.stopping) return;
     if (this.hq.store.getKv('paused') === '1') return; // planned when the box resumes
     const { settings, store } = this.hq;
-    let item = this.item(itemId);
-    const project = this.project(item.project_id);
+    // The planner is at its usage limit: the item waits as new and is planned after the reset.
+    const plannerT = teammate(settings, settings.planner.teammate);
+    if (plannerT && startable(plannerT) && plannerT.adapter !== 'mock' && heldUntil(this.hq, plannerT.id)) return;
+    let item = store.getItem(itemId);
+    if (!item || item.state !== 'new') return;
     this.planning.add(itemId);
-    item = this.set(itemId, { state: 'planning' });
     try {
+      const project = this.project(item.project_id);
+      item = this.set(itemId, { state: 'planning' });
       const cfg = settings.planner;
       const t = teammate(settings, cfg.teammate);
       let plan: Plan | null = null;
@@ -324,6 +349,12 @@ export class Engine implements EngineApi {
             cwd: project.repo_path && existsSync(project.repo_path) ? project.repo_path : settings.data_dir, teamTools: true,
           });
           const { run, result } = await done;
+          if (isLimitError(result.error) && !this.stopping) {
+            // Wait for the planner rather than plan without it.
+            const cur = store.getItem(itemId);
+            if (cur?.state === 'planning') this.set(itemId, { state: 'new' });
+            return;
+          }
           const raw = parsePlan(result.result_text);
           if (raw) plan = normalizePlan(raw, settings);
           else this.note(item, null, 'context', `The planner's answer couldn't be read (${result.status}${result.error ? `: ${line(result.error, 200)}` : ''}), so the box made a simple plan.`, 'box', run.id);
@@ -336,8 +367,10 @@ export class Engine implements EngineApi {
       if (item.state !== 'planning') return; // cancelled meanwhile
       this.applyPlan(item, plan ?? heuristicPlan(item, settings));
     } catch (err) {
-      this.boxProblem(item, 'planning', err);
-      this.set(itemId, { state: 'stuck' });
+      try {
+        this.boxProblem(item, 'planning', err);
+        if (store.getItem(itemId)?.state === 'planning') this.set(itemId, { state: 'stuck' });
+      } catch (inner) { log('error', `planning #${itemId} failed`, inner); }
     } finally {
       this.planning.delete(itemId);
     }
@@ -458,20 +491,28 @@ export class Engine implements EngineApi {
     const { settings, store } = this.hq;
     const queued = store.listItems({ states: ['queued'], limit: 1000 }).sort((a, b) => b.priority - a.priority || a.created_at.localeCompare(b.created_at));
     const projects = new Map(store.listProjects().map(p => [p.id, p]));
+    const missing = new Map<string, boolean>();
     for (const item of queued) {
       if (this.workRunsActive().length + this.starting.size >= settings.max_concurrent_runs) return;
       if (this.starting.has(item.id) || this.runner.activeFor(item.id).some(r => r.role !== 'reviewer') || this.groups.has(item.id)) continue;
-      if (projects.get(item.project_id)?.paused) continue;
+      const project = projects.get(item.project_id);
+      if (project?.paused) continue;
+      // Code work never runs without its repo (it would quietly become a read-only answer).
+      if (codeKind(item.kind)) {
+        if (!missing.has(item.project_id)) missing.set(item.project_id, repoMissing(project));
+        if (missing.get(item.project_id)) continue;
+      }
       const next = this.getNext(item.id);
       const t = teammate(settings, next?.teammate ?? item.teammate) ?? firstBuilder(settings);
       if (!t || !t.enabled || t.adapter === 'pull') continue; // pull teammates claim their own work
+      if (heldUntil(this.hq, t.id)) continue; // at its usage limit: waits for the reset, never a weaker stand-in
       const busy = this.workRunsActive().filter(r => r.teammate === t.id).length + [...this.starting].filter(id => store.getItem(id)?.teammate === t.id).length;
       if (busy >= t.max_parallel) continue;
       this.starting.add(item.id);
       store.updateItem(item.id, { state: 'running', teammate: t.id });
       void this.startWork(item.id).catch(err => {
         this.boxProblem(item, 'starting a run', err);
-        this.set(item.id, { state: 'stuck' });
+        try { if (store.getItem(item.id)?.state === 'running' && !this.runner.activeFor(item.id).length) this.set(item.id, { state: 'stuck' }); } catch { /* reported above */ }
       }).finally(() => this.starting.delete(item.id));
     }
   }
@@ -556,7 +597,8 @@ export class Engine implements EngineApi {
   private async startGroup(item: Item, project: Project, n: number): Promise<void> {
     const { settings, store } = this.hq;
     const first = teammate(settings, item.teammate)!;
-    const other = otherVendor(settings, first);
+    const candidate = otherVendor(settings, first);
+    const other = candidate && !heldUntil(this.hq, candidate.id) ? candidate : undefined;
     const group: Group = { itemId: item.id, members: [], decided: false };
     this.groups.set(item.id, group);
     const baseBranch = git.branchFor(item.id, item.title);
@@ -654,6 +696,8 @@ export class Engine implements EngineApi {
         await git.git(project.repo_path!, ['branch', '-D', m.branch]);
       }
       const it = this.set(item.id, { teammate: keep.teammate, model: keep.model, effort: keep.effort, branch: keep.branch, worktree: keep.worktree, session_ref: keep.run?.session_id ?? null });
+      // Every attempt stopped at a usage limit: nobody's work failed, it waits for the reset.
+      if (group.members.every(m => isLimitError(m.why))) return this.waitForLimit(it, keep.run!);
       return this.attemptFailed(it.id, keep.run!, `none of the ${group.members.length} attempts passed`, keep.why ?? '', 'checks');
     }
   }
@@ -700,6 +744,7 @@ export class Engine implements EngineApi {
       this.kick();
       return;
     }
+    if (isLimitError(result.error)) return this.waitForLimit(item, run, result.limit ?? null);
     this.hq.store.setKv(`stalls:${itemId}`, '0');
     if (result.status === 'unverified') return this.unverified(item, run, result);
     if (result.status !== 'succeeded') {
@@ -804,13 +849,25 @@ export class Engine implements EngineApi {
     const range = `${project.default_branch}...${item.branch}`;
     const stat = git.diffstat(project.repo_path!, range);
     try {
-      const { done } = this.runner.start({
-        item, project, teammate: t, role: 'reviewer', model: money ? cfg.money_model : cfg.model, effort: money ? cfg.money_effort : cfg.effort,
-        prompt: reviewerPrompt({ item, project, run, diffstat: stat?.summary ?? '', patch: git.patch(project.repo_path!, range), checks: '', money }),
-        system: loadPrompt('reviewer', this.opts.promptsDir), cwd: item.worktree, teamTools: false,
-      });
-      const { run: r, result } = await done;
-      if (this.cancelReasons.get(r.id)) { this.cancelReasons.delete(r.id); return null; }
+      // A reviewer at its usage limit is waited for, never skipped or swapped for a weaker one.
+      let r: Run | null = null;
+      let result: RunResult | null = null;
+      for (let tries = 0; tries < 3; tries++) {
+        if (!(await this.waitOutLimit(t.id, item.id, ['checking']))) return null;
+        const started = this.runner.start({
+          item, project, teammate: t, role: 'reviewer', model: money ? cfg.money_model : cfg.model, effort: money ? cfg.money_effort : cfg.effort,
+          prompt: reviewerPrompt({ item, project, run, diffstat: stat?.summary ?? '', patch: git.patch(project.repo_path!, range), checks: '', money }),
+          system: loadPrompt('reviewer', this.opts.promptsDir), cwd: item.worktree, teamTools: false,
+        });
+        ({ run: r, result } = await started.done);
+        if (this.cancelReasons.get(r.id)) { this.cancelReasons.delete(r.id); return null; }
+        if (!isLimitError(result.error)) break;
+      }
+      if (!r || !result) return null;
+      if (isLimitError(result.error)) {
+        this.note(this.item(item.id), null, 'review', `The reviewer kept stopping at ${limitOwner(t, t.id)}'s usage limit, so there's no verdict.`, t.id, r.id);
+        return null;
+      }
       const v = parseVerdict(result.result_text);
       const fresh = this.item(item.id);
       if (!v) { this.note(fresh, null, 'review', `The reviewer didn't leave a verdict (${result.status}${result.error ? `: ${line(result.error, 200)}` : ''}).`, t.id, r.id); return null; }
@@ -830,7 +887,7 @@ export class Engine implements EngineApi {
     item = this.set(item.id, { state: 'review' });
     const concerns = verdict?.verdict === 'concerns';
     if (project.merge === 'auto' && !item.outside_text && !isRisky(item.risks) && !concerns) {
-      void this.doMerge(item.id, 'box');
+      void this.doMerge(item.id, 'box').catch(err => this.boxProblem(item, 'merging', err));
       return;
     }
     const stat = git.diffstat(project.repo_path!, `${project.default_branch}...${item.branch}`);
@@ -844,34 +901,53 @@ export class Engine implements EngineApi {
       item.outside_text ? 'Built from text that came from outside the team, so you merge it.' : '',
     ].filter(Boolean).join('\n');
     const timeoutMin = settings.merge_card_timeout_minutes;
-    this.openCard({
+    this.askToMerge(item, facts, timeoutMin > 0 && !item.outside_text && !concerns ? timeoutMin * 60_000 : null);
+    this.emit(item, 'item.ready', `#${item.id} is ready to merge: ${item.title}`, 'info', {}, run.teammate, run.id);
+  }
+
+  private askToMerge(item: Item, facts: string, timeoutMs: number | null): Decision {
+    const project = this.project(item.project_id);
+    this.withdrawCards(item.id, ['merge']);
+    return this.openCard({
       item, kind: 'merge', question: `Merge #${item.id}: ${item.title}?`, facts,
       options: [
         { key: 'merge', label: 'Merge', effect: `merges into ${project.default_branch}${project.remote ? ' and pushes' : ''}` },
         { key: 'changes', label: 'Ask for changes', effect: 'your note goes to the same session' },
         { key: 'look', label: "I'll look first", effect: 'leaves it waiting' },
       ],
-      default_key: 'merge', risk: cardRisk(item.risks),
-      timeout_ms: timeoutMin > 0 && !item.outside_text && !concerns ? timeoutMin * 60_000 : null, group_key: 'merge',
+      default_key: 'merge', risk: cardRisk(item.risks), timeout_ms: timeoutMs, group_key: 'merge',
     });
-    this.emit(item, 'item.ready', `#${item.id} is ready to merge: ${item.title}`, 'info', {}, run.teammate, run.id);
   }
 
+  // One merge per item at a time; the repo's queue keeps merges across items in order.
   private async doMerge(itemId: number, via: string): Promise<void> {
+    if (this.merging.has(itemId)) return;
+    this.merging.add(itemId);
+    try { await this.mergeNow(itemId, via); } finally { this.merging.delete(itemId); }
+  }
+
+  private async mergeNow(itemId: number, via: string): Promise<void> {
     let item = this.item(itemId);
+    if (item.state !== 'review' && item.state !== 'unverified') return; // moved on meanwhile
     const project = this.project(item.project_id);
-    if (!item.branch || !project.repo_path) throw new EngineError(409, `#${itemId} has no branch to merge`);
-    const out = await git.merge(project.repo_path, item.branch, project.default_branch, `Merge #${item.id}: ${item.title} (hq)`);
+    if (!item.branch || !git.isRepo(project.repo_path)) throw new EngineError(409, `#${itemId} has no branch to merge`);
+    // A branch with nothing new would "merge" as a no-op, and its undo would revert someone else's commit.
+    const ahead = await git.commitsAhead(project.repo_path, project.default_branch, item.branch);
+    const out: git.MergeOutcome = ahead > 0
+      ? await git.merge(project.repo_path, item.branch, project.default_branch, `Merge #${item.id}: ${item.title} (hq)`)
+      : { ok: false, conflict: false, error: `${item.branch} has nothing that isn't already on ${project.default_branch}` };
     if (!out.ok) {
       if (out.conflict) {
         this.emit(item, 'item.merge_conflict', `#${item.id} doesn't merge cleanly: ${out.error}`, 'notable');
         const run = this.lastWorkRun(itemId) ?? undefined;
         if (run) return this.attemptFailed(itemId, run, out.error, out.error, 'conflict');
       }
-      this.boxProblem(item, 'merging', out.error);
+      this.emit(item, 'item.merge_failed', `Couldn't merge #${item.id}: ${line(out.error, 200)}`, 'notable', { error: out.error });
+      // Never left in review with nothing asking: the card comes back with what went wrong.
+      if (this.item(itemId).state === 'review') this.askToMerge(item, `The last try to merge didn't work: ${line(out.error, 500)}\nFix what it says (or ask for changes), then merge again.`, null);
       return;
     }
-    this.withdrawCards(itemId, ['merge']);
+    this.withdrawCards(itemId);
     const h = this.lastWorkRun(itemId, true)?.handoff;
     item = this.set(itemId, { state: 'done', merge_sha: out.sha, result: h?.did ?? item.result ?? 'Merged.' });
     this.emit(item, 'item.merged', `Merged #${item.id}: ${item.title}`, 'notable', { sha: out.sha, via });
@@ -924,6 +1000,148 @@ export class Engine implements EngineApi {
     this.kick();
   }
 
+  // ================= usage limits =================
+
+  // A teammate hit its usage limit: hold its work until the reset (never hand it to a weaker
+  // model), tell him once per limit window, and let everyone else keep going.
+  private noteLimit(t: TeammateConfig, hit: LimitHit): void {
+    const { store, settings } = this.hq;
+    const held = settings.teammates.filter(x => x.id === t.id || sameAccount(x, t));
+    const already = held.some(x => heldUntil(this.hq, x.id));
+    let until = hit.resets_at;
+    for (const x of held) {
+      const cur = heldUntil(this.hq, x.id);
+      if (cur && Date.parse(cur) > Date.parse(until)) until = cur;
+    }
+    for (const x of held) {
+      store.setKv(`limit:${x.id}`, until);
+      this.armLimitTimer(x.id, until);
+    }
+    if (already) return; // this window was already announced
+    const ids = new Set(held.map(x => x.id));
+    const waiting = store.listItems({ states: ['new', 'queued', 'running'], limit: 5000 })
+      .filter(i => (i.state === 'new' ? ids.has(settings.planner.teammate) : !!i.teammate && ids.has(i.teammate)));
+    const n = Math.max(1, waiting.length);
+    const when = clockWords(until, settings.timezone);
+    this.hq.bus.emit({
+      type: 'limit.reached', importance: 'notable', actor: 'box',
+      summary: `${limitOwner(t, t.id)}'s limit is reached: ${n} item${n === 1 ? '' : 's'} wait${n === 1 ? 's' : ''} until ${when}${hit.parsed ? '' : ' (estimated)'}`,
+      data: { teammates: [...ids], resets_at: until, items: n, estimated: !hit.parsed, message: hit.message },
+    });
+  }
+
+  // The item goes back in the queue as it was: same teammate, same model, warm when it can be.
+  private waitForLimit(item: Item, run: Run, hit: LimitHit | null = null): void {
+    const t = teammate(this.hq.settings, run.teammate);
+    if (t && !heldUntil(this.hq, t.id)) this.noteLimit(t, hit ?? { message: 'usage limit', resets_at: new Date(Date.now() + 3600_000).toISOString(), parsed: false });
+    const until = heldUntil(this.hq, run.teammate);
+    this.setNext(item.id, { kind: 'limit', body: '', warm: !!run.session_id, role: run.role === 'retry' ? 'retry' : 'builder', teammate: run.teammate });
+    const it = this.set(item.id, { state: 'queued', teammate: run.teammate });
+    const who = limitOwner(t, run.teammate);
+    this.emit(it, 'item.waiting_limit', `#${item.id} waits for ${who}'s limit to reset${until ? ` at ${clockWords(until, this.hq.settings.timezone)}` : ''}`, 'info', { resets_at: until }, 'box', run.id);
+    this.kick();
+  }
+
+  private armLimitTimer(id: string, until: string): void {
+    const old = this.limitTimers.get(id);
+    if (old) clearTimeout(old);
+    const ms = Math.min(Math.max(0, Date.parse(until) - Date.now()) + 100, 2_147_000_000);
+    const timer = setTimeout(() => { this.limitTimers.delete(id); this.tick(); }, ms);
+    timer.unref();
+    this.limitTimers.set(id, timer);
+  }
+
+  // Holds whose time has come are lifted; their work starts again in this same tick.
+  private clearLimits(): void {
+    const { store, settings } = this.hq;
+    const lifted: TeammateConfig[] = [];
+    for (const t of settings.teammates) {
+      const v = store.getKv(`limit:${t.id}`);
+      if (!v || heldUntil(this.hq, t.id)) continue;
+      store.setKv(`limit:${t.id}`, '');
+      lifted.push(t);
+    }
+    const said = new Set<string>();
+    for (const t of lifted) {
+      const who = limitOwner(t, t.id);
+      if (said.has(who)) continue;
+      said.add(who);
+      const ids = new Set(lifted.filter(x => limitOwner(x, x.id) === who).map(x => x.id));
+      const n = store.listItems({ states: ['new', 'queued'], limit: 5000 })
+        .filter(i => (i.state === 'new' ? ids.has(settings.planner.teammate) : !!i.teammate && ids.has(i.teammate))).length;
+      this.hq.bus.emit({ type: 'limit.reset', importance: 'info', actor: 'box', summary: `${who}'s limit has reset${n ? `; ${n} item${n === 1 ? '' : 's'} pick${n === 1 ? 's' : ''} up again` : ''}`, data: { teammates: [...ids] } });
+    }
+  }
+
+  // Waits while a teammate is at its limit. False if the box stopped or the item moved on meanwhile.
+  private async waitOutLimit(teammateId: string, itemId: number, states: string[]): Promise<boolean> {
+    for (;;) {
+      if (this.stopping) return false;
+      if (!states.includes(this.hq.store.getItem(itemId)?.state ?? '')) return false;
+      const until = heldUntil(this.hq, teammateId);
+      if (!until) return true;
+      const ms = Math.min(Math.max(50, Date.parse(until) - Date.now() + 100), 30_000);
+      await new Promise<void>(r => { const t = setTimeout(r, ms); t.unref(); });
+    }
+  }
+
+  // ================= what keeps work from moving =================
+
+  // A project whose repo isn't where the settings say: said once, calmly, and again once it's back.
+  private checkRepos(): void {
+    const { store } = this.hq;
+    for (const p of store.listProjects()) {
+      if (!p.repo_path) continue;
+      const key = `repo_missing:${p.id}`;
+      const said = store.getKv(key);
+      const missing = repoMissing(p);
+      if (missing && said !== p.repo_path) {
+        store.setKv(key, p.repo_path);
+        const waiting = store.listItems({ project_id: p.id, states: ['queued'], limit: 1000 }).filter(i => codeKind(i.kind)).length;
+        this.hq.bus.emit({
+          type: 'project.repo_missing', importance: 'notable', actor: 'box', project_id: p.id,
+          summary: `${p.name}: there's no git repo at ${p.repo_path}, so code work for it waits${waiting ? ` (${waiting} item${waiting === 1 ? '' : 's'})` : ''}. Clone it there or change the path in Projects.`,
+          data: { repo_path: p.repo_path },
+        });
+      } else if (!missing && said) {
+        store.setKv(key, '');
+        this.hq.bus.emit({ type: 'project.repo_found', importance: 'info', actor: 'box', project_id: p.id, summary: `${p.name}: found the repo at ${p.repo_path}` });
+        this.kick();
+      }
+    }
+  }
+
+  // Items in a state that only a card or a run can move, with neither: bring back what moves them.
+  // `graceMs` leaves alone anything that changed just now (an answer or a merge may be on its way).
+  private rescue(graceMs = 60_000): void {
+    const { store } = this.hq;
+    const cutoff = new Date(Date.now() - graceMs).toISOString();
+    for (const item of store.listItems({ states: ['review', 'waiting_owner'], limit: 1000 })) {
+      if (item.updated_at > cutoff || this.merging.has(item.id) || this.planning.has(item.id)) continue;
+      if (store.listDecisions({ status: 'open', item_id: item.id, limit: 1 }).length) continue;
+      if (this.runner.activeFor(item.id).length) continue;
+      const project = store.getProject(item.project_id);
+      if (item.state === 'review') {
+        // "I'll look first" means it waits for him on purpose.
+        const lastMerge = store.listDecisions({ item_id: item.id, limit: 20 }).find(d => d.kind === 'merge');
+        if (lastMerge?.status === 'answered' && lastMerge.answer === 'look') continue;
+        if (!item.branch || !git.isRepo(project?.repo_path)) {
+          this.set(item.id, { state: 'stuck' });
+          this.emit(item, 'item.stuck', `#${item.id} was ready to merge but its branch is gone; it waits for you`, 'notable');
+          continue;
+        }
+        const h = this.lastWorkRun(item.id, true)?.handoff;
+        this.askToMerge(item, [h?.did ? `What changed: ${line(h.did, 500)}` : '', 'Asked again: the earlier card was answered but the merge never finished.'].filter(Boolean).join('\n'), null);
+        continue;
+      }
+      // waiting_owner with nothing open: before any run, the plan card comes back; after, the work carries on.
+      const worked = store.listRuns({ item_id: item.id, limit: 50 }).some(r => r.role !== 'planner');
+      if (!worked && item.plan) { this.applyPlan(item, item.plan); continue; }
+      if (!worked) { this.set(item.id, { state: 'new' }); void this.plan(item.id); continue; }
+      this.continueWith(item, 'answer', 'Your question was answered; the answer is in the notes on this item (read it with item_context). Carry on.');
+    }
+  }
+
   // ================= heartbeat =================
 
   private heartbeat(): void {
@@ -968,14 +1186,18 @@ export class Engine implements EngineApi {
     this.kick();
   }
 
-  // Work for Duet or Muse that nobody picked up for a day.
+  // Work for Duet or Muse that nobody picked up, or that was claimed and never handed back, for a day.
   private waitingLong(): void {
-    for (const i of this.hq.store.listItems({ states: ['queued'], limit: 1000 })) {
+    for (const i of this.hq.store.listItems({ states: ['queued', 'running'], limit: 1000 })) {
       const t = teammate(this.hq.settings, i.teammate);
       if (t?.adapter !== 'pull' || Date.now() - Date.parse(i.updated_at) < WAITING_LONG_MS) continue;
-      if (this.hq.store.getKv(`waitlong:${i.id}`)) continue;
-      this.hq.store.setKv(`waitlong:${i.id}`, '1');
-      this.emit(i, 'item.waiting_long', `#${i.id} has waited over a day for ${t.name} to pick it up: ${i.title}`, 'notable');
+      const key = `waitlong:${i.id}:${i.state}`;
+      if (this.hq.store.getKv(key)) continue;
+      if (i.state === 'running' && !this.hq.store.listRuns({ item_id: i.id, statuses: ['running'], limit: 5 }).some(r => r.adapter === 'pull')) continue;
+      this.hq.store.setKv(key, '1');
+      this.emit(i, 'item.waiting_long', i.state === 'queued'
+        ? `#${i.id} has waited over a day for ${t.name} to pick it up: ${i.title}`
+        : `${t.name} took #${i.id} over a day ago and hasn't handed it back: ${i.title}`, 'notable');
     }
   }
 
@@ -1040,7 +1262,14 @@ export class Engine implements EngineApi {
         this.note(item, d.project_id, 'owner', text, 'owner');
         if (!item) return;
         const t = teammate(this.hq.settings, d.asked_by);
-        if (!t || t.adapter === 'pull' || !startable(t)) return; // pull teammates read the note when they next look
+        if (!t || t.adapter === 'pull' || !startable(t)) {
+          // Pull teammates read the note when they next look. If the item stopped to wait for
+          // this answer, it goes back to whoever has it so it isn't left waiting on nothing.
+          if (item.state === 'waiting_owner' && !this.hq.store.listDecisions({ status: 'open', item_id: item.id }).length) {
+            this.continueWith(item, 'answer', `${d.question}\n\nHis answer: ${opt?.label ?? key}${note ? `\n\n${note}` : ''}`);
+          }
+          return;
+        }
         if (this.runner.activeFor(item.id).some(r => r.role !== 'reviewer' && r.role !== 'planner')) {
           this.setNext(item.id, { kind: 'answer', body: `${opt?.label ?? key}${note ? `\n\n${note}` : ''}`, role: 'builder', warm: true, teammate: t.id });
           return;
@@ -1088,6 +1317,10 @@ export class Engine implements EngineApi {
     const text = note?.trim() || null;
     const stopRuns = (): void => {
       for (const r of this.runner.activeFor(item.id)) { this.cancelReasons.set(r.id, 'owner'); this.runner.cancel(r.id); }
+      // A pull teammate's claim ends too, so its run isn't shown as running forever.
+      for (const r of this.hq.store.listRuns({ item_id: item.id, statuses: ['running', 'starting'], limit: 20 })) {
+        if (r.adapter === 'pull') this.hq.store.updateRun(r.id, { status: 'cancelled', ended_at: new Date().toISOString(), error: 'stopped by the owner' });
+      }
       const g = this.groups.get(item.id);
       if (g) { g.decided = true; this.groups.delete(item.id); }
     };
@@ -1107,17 +1340,23 @@ export class Engine implements EngineApi {
         return this.item(item.id);
       case 'undo': {
         if (!item.merge_sha) throw new EngineError(409, `#${item.id} was never merged`);
+        if (item.state === 'undone') throw new EngineError(409, `#${item.id} is already undone`);
+        if (this.undoing.has(item.id)) throw new EngineError(409, `#${item.id} is already being undone`);
+        if (['planning', 'running', 'checking'].includes(item.state)) throw new EngineError(409, `#${item.id} is ${item.state} again; stop it first, then undo`);
         const project = this.project(item.project_id);
-        void git.revertMerge(project.repo_path!, item.merge_sha, project.default_branch).then(async r => {
+        if (!git.isRepo(project.repo_path)) throw new EngineError(409, `${project.name}'s repo isn't on the box, so the merge can't be undone here`);
+        this.undoing.add(item.id);
+        void git.revertMerge(project.repo_path, item.merge_sha, project.default_branch).then(async r => {
           if (!r.ok) { this.boxProblem(item, 'undoing the merge', r.error); return; }
           const it = this.set(item.id, { state: 'undone' });
+          this.withdrawCards(item.id);
           if (text) this.note(it, null, 'owner', `Undone: ${text}`, 'owner');
           this.emit(it, 'item.undone', `Undid #${item.id}: ${item.title}`, 'notable', { revert_sha: r.sha, merge_sha: item.merge_sha });
           if (project.remote) {
             const p = await git.push(project.repo_path!, project.remote, project.default_branch);
             if (!p.ok) this.emit(it, 'push.failed', `Undid #${item.id} locally, but pushing failed: ${line(p.stderr, 200)}`, 'notable');
           }
-        }).catch(err => this.boxProblem(item, 'undoing the merge', err));
+        }).catch(err => this.boxProblem(item, 'undoing the merge', err)).finally(() => this.undoing.delete(item.id));
         return item;
       }
       case 'retry': {
@@ -1148,6 +1387,7 @@ export class Engine implements EngineApi {
       }
       case 'stop': {
         stopRuns();
+        this.withdrawCards(item.id, ['plan', 'merge', 'unverified', 'stuck']);
         const it = this.set(item.id, { state: 'stuck' });
         this.emit(it, 'item.stopped', `Stopped #${item.id}; it waits for you`, 'info', {}, 'owner');
         return it;
@@ -1356,4 +1596,10 @@ function stripBlocks(text: string): string {
 function questionTimeoutMs(settings: unknown): number {
   const m = Number((settings as { question_timeout_minutes?: number }).question_timeout_minutes ?? 30);
   return (Number.isFinite(m) && m > 0 ? m : 30) * 60_000;
+}
+
+// Two Claude Code teammates on the same login share one usage limit.
+function sameAccount(a: TeammateConfig, b: TeammateConfig): boolean {
+  if (a.adapter !== 'claude' || b.adapter !== 'claude') return false;
+  return (a.bin ?? 'claude') === (b.bin ?? 'claude') && (a.env?.CLAUDE_CONFIG_DIR ?? '') === (b.env?.CLAUDE_CONFIG_DIR ?? '');
 }

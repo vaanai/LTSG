@@ -7,7 +7,9 @@ import { join, dirname } from 'node:path';
 import type { Adapter, StartOpts, Progress, RunResult, RunHandle } from './types.ts';
 import { parseHandoff } from './types.ts';
 import type { RanAs, Wheel } from '../types.ts';
-import { runProc, teammateEnv, oneLine, describeInput, modelMatches } from './proc.ts';
+import { runProc, teammateEnv, oneLine, describeInput, modelMatches, shellQuote } from './proc.ts';
+import { detectLimit, limitError } from './limits.ts';
+import type { LimitHit } from './limits.ts';
 
 export const DEFAULT_CLAUDE_PERMISSION_ARGS = ['--dangerously-skip-permissions'];
 // Past this, the system text goes through a file instead of the command line.
@@ -32,6 +34,8 @@ export class ClaudeStream {
   sessionId: string | null = null;
   ranAs: RanAs | null = null;
   lastText = '';
+  // Set when the CLI reports that a rate limit turned the request away (epoch ms, or 0 when it gave no time).
+  limitRejectedAt: number | null = null;
   result: { text: string; isError: boolean; reason: string; cost: number | null; turns: number | null; denials: string[] } | null = null;
 
   constructor(requestedModel: string, requestedEffort: string, expectedMode: string) {
@@ -61,6 +65,15 @@ export class ClaudeStream {
         }
       }
       return out ? { line: out } : null;
+    }
+    if (ev.type === 'rate_limit_event') {
+      const info = (ev.rate_limit_info ?? ev.info ?? ev) as Json;
+      if (String(info.status ?? '').toLowerCase() === 'rejected') {
+        const at = typeof info.resetsAt === 'number' ? info.resetsAt : typeof info.resets_at === 'number' ? info.resets_at : 0;
+        this.limitRejectedAt = at > 0 ? (at < 1e12 ? at * 1000 : at) : 0;
+        return { line: 'turned away by a usage limit' };
+      }
+      return null;
     }
     if (ev.type === 'result') {
       const denials = Array.isArray(ev.permission_denials) ? (ev.permission_denials as unknown[]).map(denialText) : [];
@@ -125,11 +138,26 @@ function denialText(d: unknown): string {
 }
 
 export function claudeWheel(cwd: string, sessionId: string): Wheel {
-  return { kind: 'command', label: 'Open in Claude Code', value: `cd ${shellQuote(cwd)} && claude --resume ${sessionId}` };
+  return { kind: 'command', label: 'Open in Claude Code', value: `cd ${shellQuote(cwd)} && claude --resume ${shellQuote(sessionId)}` };
 }
 
-function shellQuote(s: string): string {
-  return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+// Did this run stop at a usage or rate limit? Reads the result, the stream's
+// rate-limit events and stderr; a finished run only counts when its whole reply is a limit notice.
+export function claudeLimit(stream: ClaudeStream, out: { code: number | null; stderrTail: string }): LimitHit | null {
+  const r = stream.result;
+  const resetsAt = stream.limitRejectedAt || null;
+  const errored = !r || r.isError || out.code !== 0;
+  const texts = errored
+    ? [r?.text ?? '', r?.reason ?? '', out.stderrTail, r ? '' : stream.lastText]
+    : [r.text];
+  for (const t of texts) {
+    const hit = detectLimit(t, { errored, resetsAt });
+    if (hit) return hit;
+  }
+  if (errored && stream.limitRejectedAt !== null) {
+    return detectLimit('rate limit reached', { errored: true, resetsAt });
+  }
+  return null;
 }
 
 export const claudeAdapter: Adapter = {
@@ -202,6 +230,8 @@ export const claudeAdapter: Adapter = {
         const where = stream.lastText ? oneLine(stream.lastText, 300) : 'no output yet';
         return { ...base, status: 'timeout', error: `Unfinished after ${Math.round(o.wallClockMs / 60000)} min; here's where I stopped: ${where}` };
       }
+      const limit = claudeLimit(stream, out);
+      if (limit) return { ...base, status: 'failed', error: limitError(limit), limit };
       if (!r) {
         const why = out.code === 0 ? 'ended without a result' : `exited with code ${out.code ?? out.signal}`;
         return { ...base, error: `${why}${out.stderrTail.trim() ? `: ${out.stderrTail.trim().slice(-1500)}` : ''}` };

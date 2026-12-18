@@ -12,6 +12,8 @@ import type { Adapter, RunHandle, RunResult } from '../adapters/types.ts';
 import { getAdapter } from '../adapters/index.ts';
 import type { AdapterDeps } from '../adapters/index.ts';
 import { line } from './util.ts';
+import { isLimitError } from '../adapters/limits.ts';
+import type { LimitHit } from '../adapters/limits.ts';
 
 const PROGRESS_EVERY_MS = 10_000;
 const TOKEN_GRACE_MS = 10 * 60_000;
@@ -47,6 +49,8 @@ export class Runner {
   private active = new Map<number, Active>();
   private tokens = new Map<string, { caller: string; runId: number; expires: number | null }>();
   private lines = new Map<number, string>();
+  // Told when any run stops at a usage limit (planner, builder, reviewer alike).
+  onLimit: ((t: TeammateConfig, hit: LimitHit, run: Run) => void) | null = null;
 
   constructor(hq: Hq, deps: AdapterDeps) {
     this.hq = hq;
@@ -122,7 +126,9 @@ export class Runner {
     const entry: Active = { run, handle: { cancel: () => undefined, done: Promise.resolve(null as unknown as RunResult) }, lastOutput: Date.now(), lastEmit: 0, lastStore: Date.now(), pendingHandoff: null };
     this.active.set(run.id, entry);
 
-    const handle = adapter.start({
+    let handle: RunHandle;
+    try {
+      handle = adapter.start({
       run, item: spec.item, project: spec.project, teammate: spec.teammate, prompt: spec.prompt, system: spec.system,
       cwd: spec.cwd, model: spec.model, effort: spec.effort, resumeSessionId: spec.resumeSessionId ?? undefined,
       mcpConfigPath, logPath, wallClockMs: settings.run_wall_clock_minutes * 60_000, repoUrl: spec.repoUrl ?? null,
@@ -152,6 +158,13 @@ export class Runner {
         }
       }
     });
+    } catch (err) {
+      // Never leave a run that didn't start counted as active: the item would wait on it forever.
+      this.active.delete(run.id);
+      this.expireTokens(run.id);
+      store.updateRun(run.id, { status: 'failed', ended_at: new Date().toISOString(), error: `could not start: ${err instanceof Error ? err.message : String(err)}` });
+      throw err;
+    }
     entry.handle = handle;
     entry.run = store.updateRun(run.id, { status: 'running', pid: handle.pid ?? null });
     bus.emit({
@@ -174,11 +187,17 @@ export class Runner {
       this.active.delete(run.id);
       this.expireTokens(run.id);
       if (final.session_id && spec.role !== 'reviewer' && spec.role !== 'planner') store.updateItem(spec.item.id, { session_ref: final.session_id });
+      const limited = isLimitError(result.error) && result.limit ? result.limit : null;
       bus.emit({
         type: 'run.finished', importance: 'info', actor: spec.teammate.id, project_id: spec.project.id, item_id: spec.item.id, run_id: run.id,
-        summary: `${spec.teammate.name} finished ${roleWords(spec.role)} #${spec.item.id}: ${result.status}${result.error ? ` (${line(result.error, 120)})` : ''}`,
-        data: { role: spec.role, status: result.status, cost_usd: result.cost_usd },
+        summary: limited
+          ? `${spec.teammate.name} hit a usage limit on #${spec.item.id} (${roleWords(spec.role)})`
+          : `${spec.teammate.name} finished ${roleWords(spec.role)} #${spec.item.id}: ${result.status}${result.error ? ` (${line(result.error, 120)})` : ''}`,
+        data: { role: spec.role, status: result.status, cost_usd: result.cost_usd, ...(limited ? { limit: true, resets_at: limited.resets_at } : {}) },
       });
+      if (limited) {
+        try { this.onLimit?.(spec.teammate, limited, final); } catch (err) { log('error', 'could not record a usage limit', err); }
+      }
       return { run: final, result: { ...result, handoff } };
     }).catch(err => {
       log('error', `run ${run.id} could not be recorded`, err);

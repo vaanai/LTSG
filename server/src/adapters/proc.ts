@@ -20,9 +20,26 @@ export function teammateEnv(t: TeammateConfig, extra: Record<string, string> = {
   const keep = new Set(t.pass_env ?? []);
   for (const k of Object.keys(env)) {
     if (keep.has(k)) continue;
-    if (BOX_SECRETS.includes(k) || k.startsWith('HQ_MCP_TOKEN_') || NESTING.includes(k)) delete env[k];
+    if (isBoxSecret(k) || NESTING.includes(k)) delete env[k];
   }
   return { ...env, ...(t.env ?? {}), ...extra };
+}
+
+export function isBoxSecret(name: string): boolean {
+  return BOX_SECRETS.includes(name) || name.startsWith('HQ_MCP_TOKEN_');
+}
+
+// The box's environment without its secrets, for anything that runs code the
+// team wrote (checks, git hooks). `keep` names any that must stay.
+export function withoutSecrets(env: NodeJS.ProcessEnv = process.env, keep: string[] = []): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const k of Object.keys(out)) if (isBoxSecret(k) && !keep.includes(k)) delete out[k];
+  return out;
+}
+
+// Quotes a value for a command the owner copies into a shell.
+export function shellQuote(s: string): string {
+  return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
 // Keeps the last `max` characters of a stream.

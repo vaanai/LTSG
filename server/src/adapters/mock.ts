@@ -6,6 +6,8 @@
 //   mock:review    asks for a review in its handoff
 //   mock:followup  files a follow-up in its handoff
 //   mock:question  answers without changing any code
+//   mock:limit     the first run in a session stops at a usage limit
+//                  (resets after HQ_MOCK_LIMIT_RESET_MS, default an hour)
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -13,9 +15,13 @@ import { randomBytes } from 'node:crypto';
 import type { Adapter, StartOpts, Progress, RunResult, RunHandle } from './types.ts';
 import { parseHandoff } from './types.ts';
 import type { RanAs } from '../types.ts';
+import { shellQuote } from './proc.ts';
+import { limitError } from './limits.ts';
 
 // Session id -> the prompt that started it, so a warm retry keeps its steering words.
 const sessions = new Map<string, string>();
+// Sessions that already hit their practice limit once.
+const limited = new Set<string>();
 
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((res, rej) => execFile('git', args, { cwd }, (err, out, errOut) => (err ? rej(new Error(errOut || err.message)) : res(out))));
@@ -43,7 +49,7 @@ export const mockAdapter: Adapter = {
     };
     const step = (ms: number): Promise<void> => new Promise(r => { const t = setTimeout(r, ms); wake = () => { clearTimeout(t); r(); }; });
     const ranAs: RanAs = { model: o.model, effort: o.effort, permission_mode: 'practice', tools: 0, mcp_servers: [], skills: 0, setting_sources: 'user,project,local', cwd: o.cwd ?? undefined, version: 'mock', warnings: [] };
-    const wheel = { kind: 'command' as const, label: 'Open the practice log', value: `cat ${o.logPath}` };
+    const wheel = { kind: 'command' as const, label: 'Open the practice log', value: `cat ${shellQuote(o.logPath)}` };
 
     const run = async (): Promise<RunResult> => {
       const result = (status: RunResult['status'], text: string | null, extra: Partial<RunResult> = {}): RunResult => ({
@@ -69,6 +75,12 @@ export const mockAdapter: Adapter = {
       if (role === 'planner') {
         const plan = { kind: 'change', summary: 'Practice plan: one piece for the practice teammate.', pieces: [{ title: o.item.title, teammate: o.teammate.id, model: o.model, effort: o.effort, brief: o.item.body, done_when: 'the checks pass', risks: [] }] };
         return result('succeeded', `Here's the plan.${block('plan', plan)}`);
+      }
+      if (has('limit') && !limited.has(sessionId)) {
+        limited.add(sessionId);
+        const resetMs = Math.max(0, Number(process.env.HQ_MOCK_LIMIT_RESET_MS ?? 3600_000));
+        const limit = { message: 'Claude AI usage limit reached (practice)', resets_at: new Date(Date.now() + resetMs).toISOString(), parsed: true };
+        return result('failed', limit.message, { error: limitError(limit), limit });
       }
       if (has('fail')) return result('failed', 'I could not get this to work (practice failure).', { error: 'practice failure (mock:fail)' });
 

@@ -6,6 +6,8 @@ import { ownerPresent } from './hq.ts';
 import type { Item, Run, Decision, HqEvent } from '../types.ts';
 import type { ItemSummary, Board, RecordRow, SinceView } from './contract.ts';
 import { teammate, startOfDay, daysAgo, median, line } from './util.ts';
+import { heldUntil, limitWords, repoMissing, codeKind } from './holds.ts';
+import { isLimitError } from '../adapters/limits.ts';
 
 // What the engine knows that the store doesn't: runs in flight and their latest lines.
 export interface Live {
@@ -30,6 +32,11 @@ export class Views {
     const active = new Map<number, Run[]>();
     for (const r of this.live.activeRuns()) active.set(r.item_id, [...(active.get(r.item_id) ?? []), r]);
     const paused = store.getKv('paused') === '1';
+    const missing = new Map<string, boolean>();
+    const repoGone = (id: string): boolean => {
+      if (!missing.has(id)) missing.set(id, repoMissing(projects.get(id)));
+      return missing.get(id)!;
+    };
 
     return items.map(item => {
       const t = teammate(settings, item.teammate);
@@ -42,7 +49,7 @@ export class Views {
         ...item,
         project_name: project?.name ?? item.project_id,
         teammate_name: t?.name ?? item.teammate,
-        waiting_on: this.waitingOn(item, decision, runs, paused, !!project?.paused),
+        waiting_on: this.waitingOn(item, decision, runs, paused, !!project?.paused, item.state === 'queued' && codeKind(item.kind) && repoGone(item.project_id) ? project?.repo_path ?? null : null),
         latest_line: this.live.latestLine(item.id) ?? store.listEvents({ item_id: item.id, limit: 1 })[0]?.summary ?? '',
         running_for_s: work ? Math.round((Date.now() - Date.parse(work.started_at)) / 1000) : null,
         ran_as_warning: !!last?.ran_as?.warnings?.length,
@@ -51,27 +58,44 @@ export class Views {
     });
   }
 
-  private waitingOn(item: Item, decision: Decision | null, runs: Run[], paused: boolean, projectPaused: boolean): string {
+  private waitingOn(item: Item, decision: Decision | null, runs: Run[], paused: boolean, projectPaused: boolean, missingRepo: string | null): string {
     if (decision) return 'you';
-    const t = teammate(this.hq.settings, item.teammate);
+    const { settings } = this.hq;
+    const t = teammate(settings, item.teammate);
+    const held = (id: string | null | undefined): string | null => {
+      const until = heldUntil(this.hq, id);
+      return until && id ? limitWords(this.hq, id, until) : null;
+    };
     switch (item.state) {
-      case 'new': case 'planning': return 'the planner';
+      case 'new': case 'planning':
+        if (item.state === 'new' && paused) return 'the box (paused)';
+        return (item.state === 'new' ? held(settings.planner.teammate) : null) ?? 'the planner';
       case 'waiting_owner': return 'you';
-      case 'queued':
+      case 'queued': {
         if (paused) return 'the box (paused)';
         if (projectPaused) return 'the project (paused)';
+        if (missingRepo) return `the project's repo (not found at ${missingRepo})`;
         if (!t) return 'a teammate';
         if (t.adapter === 'pull') return `${t.name} to pick it up`;
         if (!t.enabled) return `${t.name} (switched off)`;
-        return 'a free slot';
+        return held(t.id) ?? 'a free slot';
+      }
       case 'running': {
         const r = runs.find(x => x.role !== 'reviewer');
         return r ? (teammate(this.hq.settings, r.teammate)?.name ?? r.teammate) : (t?.name ?? 'a teammate');
       }
-      case 'checking': return runs.some(r => r.role === 'reviewer') ? 'checks and a reviewer' : 'checks';
-      case 'review': return runs.some(r => r.role === 'reviewer') ? 'a reviewer' : 'the merge queue';
+      case 'checking': {
+        if (runs.some(r => r.role === 'reviewer')) return 'checks and a reviewer';
+        const r = held(settings.reviewer.teammate);
+        return r ? `a reviewer (${r})` : 'checks';
+      }
+      case 'review': {
+        if (runs.some(r => r.role === 'reviewer')) return 'a reviewer';
+        const p = this.hq.store.getProject(item.project_id);
+        return p?.merge === 'auto' && !item.outside_text && !item.risks.some(r => r !== 'reversible') ? 'the merge queue' : 'you (merge when ready)';
+      }
       case 'unverified': return 'you';
-      case 'stuck': return 'the box (trying again)';
+      case 'stuck': return runs.length ? 'the box (trying again)' : 'you (retry or cancel)';
       case 'failed': return 'you (it gave up)';
       default: return 'nothing';
     }
@@ -114,7 +138,7 @@ export class Views {
     }
     const merged = store.listEvents({ since, limit: 5000 }).filter(e => e.type === 'item.merged');
     const undone = store.listEvents({ since, limit: 5000 }).filter(e => e.type === 'item.undone');
-    const retries = merged.map(e => Math.max(0, store.listRuns({ item_id: e.item_id!, limit: 200 }).filter(r => r.role === 'builder' || r.role === 'retry').length - 1));
+    const retries = merged.map(e => Math.max(0, store.listRuns({ item_id: e.item_id!, limit: 200 }).filter(r => (r.role === 'builder' || r.role === 'retry') && !isLimitError(r.error)).length - 1));
     const decided = store.listDecisions({ limit: 5000 }).filter(d => d.answered_at && d.answered_at >= since && d.answered_via !== 'timer');
     const round = (n: number | null): number | null => (n === null ? null : Math.round(n * 10) / 10);
     return {
@@ -140,6 +164,7 @@ export class Views {
 
     const rows = new Map<string, RecordRow & { _cost: number[]; _min: number[] }>();
     for (const r of runs) {
+      if (isLimitError(r.error)) continue; // stopped by a usage limit: not a result of anyone's work
       const item = itemOf(r.item_id);
       const kind = r.role === 'planner' || r.role === 'reviewer' ? r.role : item?.kind ?? 'change';
       const key = `${r.teammate}|${r.model_requested}|${kind}`;
