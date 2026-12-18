@@ -71,7 +71,8 @@ export interface Plan {
 export interface Item {
   id: number;
   project_id: string;
-  parent_id: number | null;
+  parent_id: number | null;  // the split item this is a piece of (its pieces finish it; cancelling it cancels them)
+  origin_id: number | null;  // the item this follow-up grew out of (independent work: never cancelled with it)
   title: string;
   body: string;
   kind: ItemKind;

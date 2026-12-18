@@ -46,6 +46,7 @@ export interface ItemDetail {
   notes: Note[];
   decisions: Decision[];
   diffstat: { files: { path: string; added: number; removed: number }[]; summary: string } | null;
+  follow_ups: ItemSummary[]; // items that grew out of this one (origin_id = its id)
 }
 
 export interface RecordRow {
@@ -86,7 +87,7 @@ export interface AskOpts {
   source: Source;
   actor?: string;
   outside_text?: boolean;
-  parent_id?: number;
+  origin_id?: number;        // the item this grew out of (a follow-up); never a split piece's parent
   priority?: number;
 }
 
@@ -109,7 +110,7 @@ export type ControlAction = 'pause' | 'resume' | 'quiet' | 'normal' | 'restart' 
 export interface TeamOps {
   board(caller: string, project_id?: string): { projects: Project[]; items: ItemSummary[]; needs_you: number };
   itemContext(caller: string, item_id: number): ItemDetail;
-  fileItem(caller: string, p: { project_id: string; title: string; body: string; outside_text?: boolean; parent_id?: number }): Item;
+  fileItem(caller: string, p: { project_id: string; title: string; body: string; outside_text?: boolean; origin_id?: number }): Item;
   nextWork(caller: string): Item[];           // items assigned to a pull teammate (duet, muse) that wait to be claimed
   claim(caller: string, item_id: number): Item;
   handoff(caller: string, item_id: number, h: Handoff): Item;

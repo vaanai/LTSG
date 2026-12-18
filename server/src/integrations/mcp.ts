@@ -66,14 +66,16 @@ export const TOOLS: Tool[] = [
         title: S.str('A short title, under 100 characters.', 300),
         body: S.str('What is wrong or wanted, why it matters, and anything you already know.', 30_000),
         outside_text: { type: 'boolean', description: 'True if the body quotes text from outside the team.' },
-        parent_id: S.int('The item this grew out of, if any.'),
+        origin_id: S.int('The item this grew out of, if any. It stays its own work: cancelling that item doesn\'t cancel this one.'),
+        parent_id: S.int('Older name for origin_id.'),
       },
       required: ['project_id', 'title', 'body'],
       additionalProperties: false,
     },
     call: (ops, caller, a) => ops.fileItem(caller, {
       project_id: a.project_id as string, title: a.title as string, body: a.body as string,
-      outside_text: a.outside_text as boolean | undefined, parent_id: a.parent_id as number | undefined,
+      outside_text: a.outside_text as boolean | undefined,
+      origin_id: (a.origin_id ?? a.parent_id) as number | undefined,
     }),
   },
   {

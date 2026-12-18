@@ -329,7 +329,7 @@ export class Engine implements EngineApi {
     const { project, guessed } = this.resolveProject(body, opts.project_id);
     const item = this.hq.store.createItem({
       project_id: project.id, title, body, source: opts.source, outside_text: opts.outside_text ? 1 : 0,
-      parent_id: opts.parent_id ?? null, priority: opts.priority ?? 0, state: 'new',
+      origin_id: opts.origin_id ?? null, priority: opts.priority ?? 0, state: 'new',
     });
     // Nobody named the project: the planner picks it, and the card says which.
     if (guessed) this.hq.store.setKv(`pick:${item.id}`, 'open');
@@ -814,7 +814,7 @@ export class Engine implements EngineApi {
       const project = f.project && this.hq.store.getProject(f.project) ? f.project : item.project_id;
       try {
         this.createAndPlan(line(f.title, 90), `${f.title}\n\n${f.body ?? ''}\n\n(Follow-up from #${item.id}: ${item.title})`, {
-          project_id: project, source: 'teammate', actor: run.teammate, outside_text: !!item.outside_text,
+          project_id: project, source: 'teammate', actor: run.teammate, outside_text: !!item.outside_text, origin_id: item.id,
         });
       } catch (err) { log('warn', 'could not file a follow-up', err); }
     }
@@ -2135,6 +2135,7 @@ export class Engine implements EngineApi {
       notes: store.listNotes({ item_id: item.id, limit: 200 }),
       decisions: store.listDecisions({ item_id: item.id, limit: 100 }),
       diffstat: range ? git.diffstat(project.repo_path!, range) : null,
+      follow_ups: this.views.summarize(store.listItems({ origin_id: item.id, limit: 100 })),
     };
   }
 
@@ -2189,10 +2190,11 @@ export class Engine implements EngineApi {
 
       fileItem: (caller, p) => {
         this.project(p.project_id);
+        if (p.origin_id != null) this.item(p.origin_id); // a link to an item that isn't there is a 404, not a broken row
         const title = line(p.title, 90);
         return this.createAndPlan(title, `${p.title}\n\n${p.body}`.trim(), {
           project_id: p.project_id, source: this.sourceFor(caller), actor: caller,
-          outside_text: caller === 'muse' || !!p.outside_text, parent_id: p.parent_id,
+          outside_text: caller === 'muse' || !!p.outside_text, origin_id: p.origin_id ?? undefined,
         });
       },
 

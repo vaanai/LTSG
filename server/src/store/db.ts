@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 CREATE TABLE IF NOT EXISTS items (
   id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id),
-  parent_id INTEGER REFERENCES items(id), title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+  parent_id INTEGER REFERENCES items(id), origin_id INTEGER REFERENCES items(id), title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL DEFAULT 'change', state TEXT NOT NULL DEFAULT 'new', source TEXT NOT NULL DEFAULT 'owner',
   plan TEXT, teammate TEXT, model TEXT, effort TEXT, risks TEXT NOT NULL DEFAULT '[]',
   outside_text INTEGER NOT NULL DEFAULT 0, branch TEXT, worktree TEXT, session_ref TEXT,
@@ -111,6 +111,30 @@ export class Store {
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(file === ':memory:' ? ':memory:' : join(dataDir, file));
     this.db.exec(SCHEMA);
+    this.migrate();
+  }
+
+  // Changes to the shape of an existing hq.db, each applied once.
+  private migrate(): void {
+    const cols = (this.db.prepare('PRAGMA table_info(items)').all() as Row[]).map(r => String(r.name));
+    if (!cols.includes('origin_id')) {
+      // origin_id: the item a follow-up grew out of. parent_id now means only "a piece of this
+      // split item" (cancelling a parent cancels its pieces, never its follow-ups).
+      this.db.exec('ALTER TABLE items ADD COLUMN origin_id INTEGER REFERENCES items(id)');
+      // Items filed under one that was never split were follow-ups all along.
+      this.db.exec(`UPDATE items SET origin_id = parent_id, parent_id = NULL
+        WHERE parent_id IS NOT NULL AND parent_id IN (
+          SELECT id FROM items WHERE plan IS NULL OR json_valid(plan) = 0
+            OR coalesce(json_array_length(json_extract(plan, '$.pieces')), 0) < 2)`);
+      // Follow-ups from a handoff only named their origin in the body.
+      const marked = this.db.prepare(`SELECT id, body FROM items WHERE origin_id IS NULL AND source = 'teammate' AND body LIKE '%(Follow-up from #%'`).all() as Row[];
+      const set = this.db.prepare('UPDATE items SET origin_id = ? WHERE id = ? AND EXISTS (SELECT 1 FROM items WHERE id = ?)');
+      for (const r of marked) {
+        const m = /\(Follow-up from #(\d+):/.exec(String(r.body));
+        if (m) set.run(Number(m[1]), Number(r.id), Number(m[1]));
+      }
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS items_origin ON items(origin_id)');
   }
 
   private insert(table: string, obj: Record<string, unknown>): number {
@@ -174,12 +198,13 @@ export class Store {
     this.update('items', 'id', id, { ...patch, updated_at: now() } as Record<string, unknown>);
     return this.getItem(id)!;
   }
-  listItems(f: { project_id?: string; states?: string[]; parent_id?: number | null; limit?: number; since?: string } = {}): Item[] {
+  listItems(f: { project_id?: string; states?: string[]; parent_id?: number | null; origin_id?: number; limit?: number; since?: string } = {}): Item[] {
     const where: string[] = []; const args: (string | number)[] = [];
     if (f.project_id) { where.push('project_id = ?'); args.push(f.project_id); }
     if (f.states?.length) { where.push(`state IN (${f.states.map(() => '?').join(',')})`); args.push(...f.states); }
     if (f.parent_id === null) where.push('parent_id IS NULL');
     else if (f.parent_id !== undefined) { where.push('parent_id = ?'); args.push(f.parent_id); }
+    if (f.origin_id !== undefined) { where.push('origin_id = ?'); args.push(f.origin_id); }
     if (f.since) { where.push('updated_at >= ?'); args.push(f.since); }
     const sql = `SELECT * FROM items ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY priority DESC, updated_at DESC LIMIT ${f.limit ?? 500}`;
     return (this.db.prepare(sql).all(...args) as Row[]).map(toItem);

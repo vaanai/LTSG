@@ -77,7 +77,7 @@ function fakeEngine(hq: Hq): EngineApi {
     itemDetail(id): ItemDetail {
       const item = store.getItem(id);
       if (!item) throw new Error(`item ${id} not found`);
-      return { item: { ...item, project_name: 'HQ', teammate_name: null, waiting_on: '', latest_line: '', running_for_s: null, ran_as_warning: false, open_decision_id: null }, project: store.getProject(item.project_id)!, children: [], runs: [], events: [], notes: [], decisions: [], diffstat: null };
+      return { item: { ...item, project_name: 'HQ', teammate_name: null, waiting_on: '', latest_line: '', running_for_s: null, ran_as_warning: false, open_decision_id: null }, project: store.getProject(item.project_id)!, children: [], runs: [], events: [], notes: [], decisions: [], diffstat: null, follow_ups: [] };
     },
     diff: () => 'diff --git a/x b/x\n',
     team: () => ({ teammates: [], record: [], lessons: [] }),

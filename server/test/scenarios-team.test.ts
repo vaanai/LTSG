@@ -105,16 +105,23 @@ test('a teammate\'s follow-up becomes its own item, is planned and is worked lik
   assert.ok(sh(repo, 'log', '--merges', '--format=%s', 'main').includes(`Merge #${follow.id}: Follow-up from #${parent}`));
 });
 
-test('a follow-up is linked to the item it came from', {
-  todo: 'follow-ups filed from a handoff get no parent_id (engine.ts sideEffects → createAndPlan); only the body names the parent, so the desk can\'t show the link',
-}, async () => {
+test('a follow-up is linked to the item it came from, and outlives it', async () => {
   const c = box.client;
   const parent = await c.launch({ project_id: 'demo', title: 'Another follow-up', body: 'mock:followup mock:question', kind: 'research' });
   const follow = await waitFor('the follow-up item', async () =>
     (await c.ok('GET', '/api/items?project_id=demo&limit=200')).items.find((i: any) => i.title === `Follow-up from #${parent}`));
-  const fd = await c.item(follow.id);
   try {
-    assert.equal(fd.item.parent_id, parent);
+    const fd = await c.item(follow.id);
+    assert.equal(fd.item.origin_id, parent, 'the follow-up names where it came from');
+    assert.equal(fd.item.parent_id, null, 'a follow-up is its own work, not a piece of the item');
+    const pd = await c.item(parent);
+    assert.deepEqual((pd.follow_ups as any[]).map(f => f.id), [follow.id], 'the origin lists what grew out of it');
+    assert.deepEqual(pd.children, [], 'and doesn\'t count it as one of its pieces');
+    // Cancelling where it came from leaves the follow-up alone.
+    await c.ok('POST', `/api/items/${parent}/action`, { action: 'cancel' });
+    await c.waitState(parent, 'cancelled');
+    await new Promise(r => setTimeout(r, 200));
+    assert.notEqual(await c.stateOf(follow.id), 'cancelled');
   } finally {
     await c.ok('POST', `/api/items/${follow.id}/action`, { action: 'cancel' });
   }
@@ -306,7 +313,8 @@ test('the team tools keep work moving: file a linked piece, wake a failed item f
 
   // Duet files a piece of work under it, linked.
   const piece = await c.tool(DUET, 'file_item', { project_id: 'demo', title: 'Pin the flaky dependency', body: 'Pin it to 1.2.3.', parent_id: stuck });
-  assert.equal(piece.parent_id, stuck);
+  assert.equal(piece.origin_id, stuck);
+  assert.equal(piece.parent_id, null, 'filed work is never one of the stuck item\'s split pieces');
   assert.equal(piece.source, 'duet', 'filed as Duet\'s');
   assert.equal(piece.outside_text, 0, 'Duet\'s own words are not outside text');
   await c.waitCard(piece.id, 'plan');

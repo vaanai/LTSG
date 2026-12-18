@@ -44,6 +44,13 @@ All shapes are defined in `server/src/types.ts` and `server/src/engine/contract.
 | GET | /stream | | Server-sent events. Each message: `event: hq`, `data: HqEvent`. A `: ping` comment every 25 s |
 | GET | /settings | | `{settings, secrets_set: {name: boolean}}` (never the secret values) |
 
+### Item links
+
+An `Item` (and so every `ItemSummary`) carries two links to other items, never both meaning the same thing:
+
+- `parent_id`: the split item this is a **piece** of. The parent finishes when its pieces do, and cancelling the parent cancels them. `ItemDetail.children` lists an item's pieces.
+- `origin_id`: the item this **follow-up** grew out of (filed from a teammate's handoff, or through `file_item` with `origin_id`). It's independent work: cancelling or undoing the origin leaves it alone. `ItemDetail.follow_ups` lists what grew out of an item. The desk shows it as "follow-up of #N".
+
 ## Team tools (`POST /mcp`)
 
 MCP over plain HTTP (JSON-RPC 2.0, protocol `2025-06-18`), batches allowed. Teammates the box starts get it through `--mcp-config` with a per-run token; Duet and Muse connect with their `HQ_MCP_TOKEN_<NAME>`. The tools (input schemas in `server/src/integrations/mcp.ts`):
@@ -52,7 +59,7 @@ MCP over plain HTTP (JSON-RPC 2.0, protocol `2025-06-18`), batches allowed. Team
 |---|---|
 | `board` | Projects, open items and how many cards wait for the owner |
 | `item_context` | One item in full: plan, runs, notes, decisions |
-| `file_item` | Files new work in a project (`outside_text` if it came from outside) |
+| `file_item` | Files new work in a project (`outside_text` if it came from outside; `origin_id` for the item it grew out of, `parent_id` is accepted as an older name for it) |
 | `next_work` | Work assigned to the caller (pull teammates) that waits to be claimed |
 | `claim` | Takes an item |
 | `handoff` | Finishes an item: what was done, evidence, what's open, review wanted, follow-ups, lesson |
