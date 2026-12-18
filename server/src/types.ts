@@ -60,6 +60,12 @@ export interface Plan {
   pieces: PlanPiece[];
   needs_owner?: string;   // why it needs him, if it does
   estimate?: string;
+  project_id?: string;    // the project the planner put it in, when he didn't name one
+  project_why?: string;   // the planner's reason, in a few words
+  // How the item's project was chosen when he didn't name it: the planner read the ask
+  // and the briefs ("planner"), or no planner could run and the box went with the most
+  // recently active project ("guessed"). Absent when he (or a teammate) named it.
+  project_pick?: 'planner' | 'guessed';
 }
 
 export interface Item {

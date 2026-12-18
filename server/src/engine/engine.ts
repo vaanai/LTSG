@@ -71,6 +71,7 @@ export interface EngineOptions {
   tickMs?: number;
   promptsDir?: string;
   loginRecheckMs?: number;           // how often one item is let through to see if a missing sign-in is fixed
+  practicePlanner?: boolean;         // let the practice teammate plan (tests); normally a mock planner means the box plans by itself
 }
 
 export class Engine implements EngineApi {
@@ -321,28 +322,58 @@ export class Engine implements EngineApi {
   }
 
   private createAndPlan(title: string, body: string, opts: AskOpts): Item {
-    const project = this.resolveProject(body, opts.project_id);
+    const { project, guessed } = this.resolveProject(body, opts.project_id);
     const item = this.hq.store.createItem({
       project_id: project.id, title, body, source: opts.source, outside_text: opts.outside_text ? 1 : 0,
       parent_id: opts.parent_id ?? null, priority: opts.priority ?? 0, state: 'new',
     });
+    // Nobody named the project: the planner picks it, and the card says which.
+    if (guessed) this.hq.store.setKv(`pick:${item.id}`, 'open');
     const fromTeam = opts.source !== 'owner' && opts.source !== 'grokbot';
     this.emit(item, 'item.created', fromTeam ? `New follow-up from ${opts.actor ?? opts.source}: ${title}` : `New: ${title}`, fromTeam ? 'notable' : 'info', { source: opts.source }, opts.actor ?? opts.source);
     void this.plan(item.id);
     return item;
   }
 
-  private resolveProject(text: string, id?: string): Project {
+  // The project an ask goes to. `guessed` when nothing named one and there was a real choice:
+  // it starts in the most recently active project and the planner picks properly.
+  private resolveProject(text: string, id?: string): { project: Project; guessed: boolean } {
     const { store } = this.hq;
-    if (id) return this.project(id);
+    if (id) return { project: this.project(id), guessed: false };
     const projects = store.listProjects();
     const lower = text.toLowerCase();
     const named = projects.find(p => [p.id, p.name].some(n => n && n.length > 1 && new RegExp(`(^|[^a-z0-9])${n.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`).test(lower)));
-    if (named) return named;
+    if (named) return { project: named, guessed: false };
+    const guessed = projects.length > 1;
     const recent = store.db.prepare('SELECT project_id FROM items ORDER BY last_event_at DESC LIMIT 1').get() as { project_id?: string } | undefined;
-    if (recent?.project_id) { const p = store.getProject(recent.project_id); if (p) return p; }
-    if (projects.length) return projects[0];
-    return store.getProject('inbox') ?? store.upsertProject({ id: 'inbox', name: 'Inbox', brief: 'Anything that does not belong to a project yet.' });
+    if (recent?.project_id) { const p = store.getProject(recent.project_id); if (p) return { project: p, guessed }; }
+    if (projects.length) return { project: projects[0], guessed };
+    return { project: store.getProject('inbox') ?? store.upsertProject({ id: 'inbox', name: 'Inbox', brief: 'Anything that does not belong to a project yet.' }), guessed: false };
+  }
+
+  // Projects other than `id`, the most recently active first.
+  private otherProjects(id: string, max: number): Project[] {
+    const rows = this.hq.store.db.prepare('SELECT project_id, MAX(last_event_at) AS at FROM items GROUP BY project_id').all() as { project_id: string; at: string }[];
+    const last = new Map(rows.map(r => [r.project_id, r.at]));
+    return this.hq.store.listProjects().filter(p => p.id !== id && !p.paused)
+      .sort((a, b) => (last.get(b.id) ?? '').localeCompare(last.get(a.id) ?? '') || a.name.localeCompare(b.name)).slice(0, max);
+  }
+
+  // A teammate the box can start as the planner. The practice teammate only plans when asked to (tests).
+  private plannerRuns(t: TeammateConfig): boolean {
+    return startable(t) && (t.adapter !== 'mock' || !!this.opts.practicePlanner);
+  }
+
+  private pickOpen(itemId: number): boolean { return this.hq.store.getKv(`pick:${itemId}`) === 'open'; }
+
+  // Moves an item that hasn't started into another project (the planner's pick or his).
+  private moveItem(item: Item, projectId: string, actor: string, why: string): Item {
+    if (item.project_id === projectId) return item;
+    const to = this.project(projectId);
+    const from = this.hq.store.getProject(item.project_id);
+    const moved = this.set(item.id, { project_id: to.id });
+    this.emit(moved, 'item.moved', `#${item.id} goes to ${to.name}${from ? ` (was ${from.name})` : ''}: ${why}`, 'info', { from: item.project_id, to: to.id }, actor);
+    return moved;
   }
 
   // Starts a planner run, or plans by heuristic when no planner can run.
@@ -353,11 +384,11 @@ export class Engine implements EngineApi {
     const { settings, store } = this.hq;
     // The planner is at its usage limit: the item waits as new and is planned after the reset.
     const plannerT = teammate(settings, settings.planner.teammate);
-    if (plannerT && startable(plannerT) && plannerT.adapter !== 'mock' && heldUntil(this.hq, plannerT.id)) return;
+    if (plannerT && this.plannerRuns(plannerT) && heldUntil(this.hq, plannerT.id)) return;
     // The planner isn't signed in: the item waits as new, except the one let through to check again.
-    if (plannerT && startable(plannerT) && plannerT.adapter !== 'mock' && loginHold(this.hq, plannerT.id) && !this.takeLoginProbe(plannerT)) return;
+    if (plannerT && this.plannerRuns(plannerT) && loginHold(this.hq, plannerT.id) && !this.takeLoginProbe(plannerT)) return;
     // The box can't start the planner as its runner user yet: the item waits as new.
-    if (plannerT && startable(plannerT) && plannerT.adapter !== 'mock' && this.runnerWaits(plannerT)) return;
+    if (plannerT && this.plannerRuns(plannerT) && this.runnerWaits(plannerT)) return;
     let item = store.getItem(itemId);
     if (!item || item.state !== 'new') return;
     this.planning.add(itemId);
@@ -367,11 +398,12 @@ export class Engine implements EngineApi {
       const cfg = settings.planner;
       const t = teammate(settings, cfg.teammate);
       let plan: Plan | null = null;
-      if (t && startable(t) && t.adapter !== 'mock') {
+      if (t && this.plannerRuns(t)) {
         const prompt = plannerPrompt({
           item, project, projects: store.listProjects(), team: settings.teammates.filter(x => x.enabled && (x.adapter !== 'mock' || !firstBuilder(settings) || firstBuilder(settings)?.adapter === 'mock')),
           outcomes: this.views.outcomesDigest(), lessons: store.listNotes({ project_id: project.id, kind: 'lesson', limit: 10 }),
           ownerNotes: store.listNotes({ item_id: item.id, kind: 'owner', limit: 20 }).reverse(),
+          pickProject: this.pickOpen(item.id) && store.listProjects().length > 1, routing: this.routingGuidance(),
         });
         this.emit(item, 'item.planning', `Planning #${item.id}: ${item.title}`, 'info');
         try {
@@ -398,6 +430,17 @@ export class Engine implements EngineApi {
       if (this.stopping) return;
       item = this.item(itemId);
       if (item.state !== 'planning') return; // cancelled meanwhile
+      if (this.pickOpen(itemId)) {
+        // He didn't name a project: the planner's pick, or say plainly that it's a guess.
+        const target = plan?.project_id ? store.getProject(plan.project_id) : null;
+        if (plan && target) {
+          item = this.moveItem(item, target.id, settings.planner.teammate, plan.project_why ?? 'the planner judged it belongs there');
+          plan = { ...plan, project_id: target.id, project_pick: 'planner' };
+        } else {
+          if (plan?.project_id) this.note(item, null, 'context', `The planner named a project that doesn't exist (${line(plan.project_id, 60)}), so it stays in ${this.project(item.project_id).name} for now.`);
+          plan = { ...(plan ?? heuristicPlan(item, settings)), project_id: item.project_id, project_why: undefined, project_pick: 'guessed' };
+        }
+      }
       this.applyPlan(item, plan ?? heuristicPlan(item, settings));
     } catch (err) {
       try {
@@ -417,7 +460,7 @@ export class Engine implements EngineApi {
 
   private applyPlan(item: Item, plan: Plan): void {
     const { settings } = this.hq;
-    if (!plan.pieces.length && !(plan.kind === 'question' && plan.answer)) plan = { ...heuristicPlan(item, settings), summary: plan.summary || heuristicPlan(item, settings).summary };
+    if (!plan.pieces.length && !(plan.kind === 'question' && plan.answer)) plan = { ...heuristicPlan(item, settings), summary: plan.summary || heuristicPlan(item, settings).summary, project_id: plan.project_id, project_why: plan.project_why, project_pick: plan.project_pick };
     const risks = [...new Set(plan.pieces.flatMap(p => p.risks ?? []))].filter(r => RISKY.includes(r));
     const single = plan.pieces[0];
     item = this.set(item.id, {
@@ -435,19 +478,29 @@ export class Engine implements EngineApi {
     if (!needsHim && settings.plan_autostart_seconds <= 0) { this.startPlan(item); return; }
     this.set(item.id, { state: 'waiting_owner' });
     const tName = (id: string): string => teammate(settings, id)?.name ?? id;
+    const project = this.project(item.project_id);
+    const where = plan.project_pick === 'planner'
+      ? `In ${project.name}: the planner picked it${plan.project_why ? ` (${plan.project_why})` : ''}, since you didn't name a project.`
+      : plan.project_pick === 'guessed'
+        ? `In ${project.name}: a guess (the most recently active project), since you didn't name one and no planner could pick.`
+        : '';
     const facts = [
+      where,
       plan.summary,
       ...plan.pieces.map((p, i) => `${plan.pieces.length > 1 ? `${i + 1}. ` : ''}${tName(p.teammate)} (${p.model}, ${p.effort})${p.attempts && p.attempts > 1 ? `, ${p.attempts} attempts` : ''}: ${p.title}${p.done_when ? `. Done when ${p.done_when}` : ''}${p.risks?.length ? ` [${p.risks.join(', ')}]` : ''}`),
       plan.estimate ? `Estimate: ${plan.estimate}` : '',
       plan.needs_owner ? `Why it needs you: ${plan.needs_owner}` : '',
       item.outside_text ? 'Built from text that came from outside the team, so a reviewer will look and you merge it.' : '',
     ].filter(Boolean).join('\n');
+    // When the project was picked for him, the other projects are one tap away (most recently active first).
+    const elsewhere = plan.project_pick ? this.otherProjects(project.id, 4).map(p => ({ key: `project:${p.id}`, label: `Put it in ${p.name}`, effect: 'the planner plans it again there' })) : [];
     this.openCard({
-      item, kind: 'plan', question: `Go ahead with: ${item.title}?`, facts,
+      item, kind: 'plan', question: plan.project_pick ? `In ${project.name}: go ahead with ${item.title}?` : `Go ahead with: ${item.title}?`, facts,
       options: [
         { key: 'go', label: 'Go', effect: 'the team starts on it' },
         { key: 'edit', label: 'Change the plan', effect: 'your note goes to the planner' },
         { key: 'answer', label: 'Just answer', effect: 'treat it as a question' },
+        ...elsewhere,
       ],
       default_key: 'go', risk: cardRisk(risks), timeout_ms: needsHim ? null : settings.plan_autostart_seconds * 1000, group_key: 'plan',
     });
@@ -1572,6 +1625,16 @@ export class Engine implements EngineApi {
         if (!item || item.state !== 'waiting_owner') return;
         if (key === 'go') return this.startPlan(item);
         if (key === 'edit') { this.set(item.id, { state: 'new' }); void this.plan(item.id); return; }
+        if (key.startsWith('project:')) {
+          // His pick: it stays where he put it, and the planner plans it again there.
+          const to = this.hq.store.getProject(key.slice('project:'.length));
+          if (!to) return;
+          this.hq.store.setKv(`pick:${item.id}`, 'his');
+          this.moveItem(item, to.id, 'owner', 'you moved it');
+          this.set(item.id, { state: 'new', plan: null });
+          void this.plan(item.id);
+          return;
+        }
         if (key === 'answer') {
           const plan = item.plan;
           if (plan?.answer) { this.applyPlan({ ...item, kind: 'question' }, { ...plan, kind: 'question', pieces: [] }); return; }
@@ -1782,6 +1845,14 @@ export class Engine implements EngineApi {
       default: throw new EngineError(400, `unknown control ${String(action)}`);
     }
     return { paused: store.getKv('paused') === '1', quiet: store.getKv('quiet') === '1' };
+  }
+
+  // ================= routing guidance =================
+
+  // What he approved from a weekly look at who does what; the planner reads it every plan.
+  private routingGuidance(): string | null {
+    const g = this.kv<{ text: string; approved_at: string }>('routing:guidance');
+    return g?.text ? `${g.text}\n(Approved ${g.approved_at.slice(0, 10)}.)` : null;
   }
 
   // ================= backups =================

@@ -240,3 +240,79 @@ test('a failed backup raises one alarm a day and tries again later', async () =>
   assert.equal(ok.importance, 'info');
   hq.settings.backup = { enabled: false, time: '03:30', keep: 14, dir: '' };
 });
+
+// ---- 4. the planner picks the project ----
+
+// A second box whose practice teammate really plans (the main one plans by itself).
+function plannerBox(): { hq: Hq; engine: Engine; close: () => void } {
+  const d = mkdtempSync(join(tmpdir(), 'hq-pick-'));
+  const settings: Settings = {
+    ...structuredClone(DEFAULT_SETTINGS),
+    data_dir: join(d, 'data'),
+    planner: { teammate: 'mock', model: 'mock', effort: 'high' },
+    reviewer: { teammate: 'mock', model: 'mock', effort: 'high', money_model: 'mock', money_effort: 'xhigh' },
+    plan_autostart_seconds: 3600,
+    backup: { enabled: false, time: '03:30', keep: 14, dir: '' },
+    teammates: [mock],
+  };
+  const secrets: Secrets = {
+    ownerToken: null, grokbotWebhookUrl: null, grokbotToken: null, grokApiKey: null, grokApiBase: 'http://grok.invalid',
+    telegramBotToken: null, telegramChatId: null, githubToken: null, githubWebhookSecret: null, mcpTokens: {},
+  };
+  const store = new Store(settings.data_dir);
+  const box: Hq = { settings, secrets, store, bus: new Bus(store) };
+  const e = new Engine(box, { tickMs: 500, practicePlanner: true });
+  e.start();
+  return { hq: box, engine: e, close: () => { e.stop(); rmSync(d, { recursive: true, force: true }); } };
+}
+
+test('an ask that names no project: the planner picks one from the briefs, and the card says which', async () => {
+  const b = plannerBox();
+  try {
+    b.hq.store.upsertProject({ id: 'pm', name: 'PM', brief: 'The trading bot.' });
+    b.hq.store.upsertProject({ id: 'ltsg', name: 'LTSG', brief: 'The desk and switchboard (pick me).' });
+    // PM was busy last, so the old rule would have put it there.
+    b.hq.store.createItem({ project_id: 'pm', title: 'earlier', body: 'earlier', source: 'owner', state: 'done' });
+    const item = b.engine.ask('Make the board load faster', { source: 'owner' });
+    assert.equal(item.project_id, 'pm', 'it starts in the most recently active project');
+    const card = await waitFor('plan card', () => b.hq.store.listDecisions({ status: 'open', item_id: item.id }).find(d => d.kind === 'plan'));
+    const it = b.hq.store.getItem(item.id)!;
+    assert.equal(it.project_id, 'ltsg', 'the planner moved it');
+    assert.equal(it.plan?.project_pick, 'planner');
+    assert.equal(card.project_id, 'ltsg');
+    assert.match(card.question, /^In LTSG: go ahead with Make the board load faster\?$/);
+    assert.match(card.facts, /^In LTSG: the planner picked it \(practice: the ask said so\), since you didn't name a project\./);
+    assert.ok(card.options.some(o => o.key === 'project:pm' && o.label === 'Put it in PM'), 'the other project is one tap away');
+    const moved = b.hq.store.listEvents({ item_id: item.id }).find(e => e.type === 'item.moved');
+    assert.match(moved!.summary, /goes to LTSG \(was PM\)/);
+    const planRun = b.hq.store.listRuns({ item_id: item.id }).find(r => r.role === 'planner');
+    assert.ok(planRun, 'a real planner run');
+
+    // He names the project himself: no pick, no extra options.
+    const named = b.engine.ask('Tighten the PM risk check', { source: 'owner' });
+    const c2 = await waitFor('plan card', () => b.hq.store.listDecisions({ status: 'open', item_id: named.id }).find(d => d.kind === 'plan'));
+    assert.equal(b.hq.store.getItem(named.id)!.project_id, 'pm');
+    assert.match(c2.question, /^Go ahead with/);
+    assert.ok(!c2.options.some(o => o.key.startsWith('project:')));
+  } finally { b.close(); }
+});
+
+test('with no planner it says the project is a guess, and he can move it with one tap', async () => {
+  // The main box plans by itself (no practice planner).
+  const item = engine.ask('Tidy up the readme wording', { source: 'owner' });
+  const card = await waitFor('plan card', () => openCard(item.id, 'plan'));
+  const it = hq.store.getItem(item.id)!;
+  assert.equal(it.plan?.project_pick, 'guessed');
+  const here = hq.store.getProject(it.project_id)!;
+  assert.match(card.facts, new RegExp(`^In ${here.name}: a guess \\(the most recently active project\\), since you didn't name one and no planner could pick\\.`));
+  const other = card.options.find(o => o.key.startsWith('project:'))!;
+  assert.ok(other, 'another project is offered');
+  const to = other.key.slice('project:'.length);
+  engine.answer(card.id, other.key, null, 'desk');
+  const again = await waitFor('a new plan card', () => hq.store.listDecisions({ status: 'open', item_id: item.id }).find(d => d.kind === 'plan' && d.id !== card.id));
+  assert.equal(hq.store.getItem(item.id)!.project_id, to);
+  assert.equal(hq.store.getItem(item.id)!.plan?.project_pick, undefined, 'his pick stands; no guess on the new card');
+  assert.match(again.question, /^Go ahead with/);
+  assert.ok(hq.store.listEvents({ item_id: item.id }).some(e => e.type === 'item.moved' && e.actor === 'owner'));
+  engine.itemAction(item.id, 'cancel');
+});

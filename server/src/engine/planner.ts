@@ -14,6 +14,7 @@ export type Piece = PlanPiece & { likely_files?: string[] };
 
 export function plannerPrompt(p: {
   item: Item; project: Project; projects: Project[]; team: TeammateConfig[]; outcomes: string[]; lessons: Note[]; ownerNotes: Note[];
+  pickProject?: boolean; routing?: string | null;
 }): string {
   const team = p.team.map(t =>
     `- ${t.id} (${t.name}${t.adapter === 'pull' ? ', picks work up on its own schedule' : ''}): ${t.good_at}. Models, strongest first: ${t.models.join(', ')}. Default ${t.default_model} at ${t.default_effort}.`);
@@ -28,8 +29,11 @@ export function plannerPrompt(p: {
     p.project.repo_path ? `Repo: ${p.project.repo_path} (default branch ${p.project.default_branch}). Read it; don't change it.` : 'This project has no repo on the box.',
     p.project.checks.length ? `Checks that run before a merge: ${p.project.checks.join(' && ')}` : 'No checks are set up for this project.',
     `Merges: ${p.project.merge === 'auto' ? 'the box merges by itself after the checks pass' : 'he merges'}.`,
-    `Other projects: ${p.projects.filter(x => x.id !== p.project.id).map(x => `${x.id} (${x.name})`).join(', ') || 'none'}.`,
+    p.pickProject
+      ? `## Which project\nHe didn't name a project, so the box put this in ${p.project.id} for now only because it was the most recently active. Decide where it belongs from his words and these briefs, and put that project's id in the plan as \`project_id\` with a few words why in \`project_why\` (the card shows him your pick, so he can catch it):\n${p.projects.map(x => `- ${x.id} (${x.name})${x.brief ? `: ${line(x.brief, 300)}` : ''}${x.repo_path ? '' : ' [no repo]'}`).join('\n')}`
+      : `Other projects: ${p.projects.filter(x => x.id !== p.project.id).map(x => `${x.id} (${x.name})`).join(', ') || 'none'}.`,
     `## The team\n${team.join('\n')}`,
+    p.routing ? `## Routing guidance he approved\n${p.routing}\n(His call from a weekly look at the record. Use it unless this ask is clearly different.)` : '',
     p.outcomes.length ? `## How recent work went\n${p.outcomes.join('\n')}` : '',
     p.lessons.length ? `## Lessons the team left\n${p.lessons.map(n => `- ${line(n.body, 300)}`).join('\n')}` : '',
     p.ownerNotes.length ? `## His notes on this item (his words)\n${p.ownerNotes.map(n => `- ${n.body}`).join('\n')}` : '',
@@ -73,6 +77,9 @@ export function normalizePlan(raw: Record<string, unknown>, settings: Settings):
     pieces,
     needs_owner: typeof raw.needs_owner === 'string' && raw.needs_owner.trim() ? raw.needs_owner : undefined,
     estimate: typeof raw.estimate === 'string' ? raw.estimate : undefined,
+    // Checked against the real projects by the engine, which knows them.
+    project_id: typeof raw.project_id === 'string' && raw.project_id.trim() ? raw.project_id.trim() : undefined,
+    project_why: typeof raw.project_why === 'string' && raw.project_why.trim() ? line(raw.project_why, 200) : undefined,
   };
 }
 

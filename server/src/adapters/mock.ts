@@ -9,6 +9,7 @@
 //   mock:limit     the first run in a session stops at a usage limit
 //                  (resets after HQ_MOCK_LIMIT_RESET_MS, default an hour)
 //   mock:login     the first run in a session fails because "Claude" isn't signed in
+// As the planner asked to pick a project, it picks the one whose brief says "(pick me)".
 // With a `run_as` of its own, it makes its commit as that user through sudo, the
 // way a real CLI teammate runs through the runner.
 import { execFile } from 'node:child_process';
@@ -79,8 +80,22 @@ export const mockAdapter: Adapter = {
           : { verdict: 'looks_good', summary: 'Practice reviewer: the change does what the handoff says.', concerns: [] };
         return result('succeeded', `Looked it over.${block('verdict', verdict)}`);
       }
+      if (role === 'planner' && o.prompt.includes('# Weekly look at who does what')) {
+        // The practice weekly look: proposes what the prompt's record shows, in the shape the box reads.
+        const routing = {
+          summary: 'Practice look: the practice teammate did all the work this week.',
+          changes: [{ kind: 'change', teammate: o.teammate.id, model: o.model, effort: 'high', why: 'practice: it merged everything it was given' }],
+          guidance: 'Practice guidance: keep code changes with the practice teammate at high effort.',
+        };
+        return result('succeeded', `Here's what I'd change.${block('routing', routing)}`);
+      }
       if (role === 'planner') {
-        const plan = { kind: 'change', summary: 'Practice plan: one piece for the practice teammate.', pieces: [{ title: o.item.title, teammate: o.teammate.id, model: o.model, effort: o.effort, brief: o.item.body, done_when: 'the checks pass', risks: [] }] };
+        const pick = o.prompt.includes('## Which project') ? o.prompt.match(/^- ([\w-]+) \(.*\(pick me\)/m)?.[1] : undefined;
+        const plan = {
+          kind: 'change', summary: 'Practice plan: one piece for the practice teammate.',
+          pieces: [{ title: o.item.title, teammate: o.teammate.id, model: o.model, effort: o.effort, brief: o.item.body, done_when: 'the checks pass', risks: [] }],
+          ...(pick ? { project_id: pick, project_why: 'practice: the ask said so' } : {}),
+        };
         return result('succeeded', `Here's the plan.${block('plan', plan)}`);
       }
       if (has('limit') && !limited.has(sessionId)) {

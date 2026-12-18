@@ -21,7 +21,7 @@ All shapes are defined in `server/src/types.ts` and `server/src/engine/contract.
 | GET | /me | | `{owner_name, timezone, present}` |
 | POST | /presence | | `{ok}` (desk calls every 60 s while visible; records `owner_seen_at`) |
 | GET | /board | | `Board` |
-| POST | /ask | `{text, project_id?}` | `{item}` — the command bar. The planner decides what kind of thing it is |
+| POST | /ask | `{text, project_id?}` | `{item}` — the command bar. The planner decides what kind of thing it is. With no `project_id` (and no project named in the words), the planner picks the project; `item.plan.project_pick` is then `planner` or `guessed` (no planner could run), and the plan card offers `project:<id>` options to move it |
 | POST | /launch | `LaunchOpts` | `{item}` — start a teammate directly. `project_id`, `teammate` and `body` are required; `model` and `effort` are optional and default to the teammate's `default_model` / `default_effort`; `title`, `attempts` (best of N), `review` and `kind` are optional |
 | GET | /items | `?project_id&state&limit` | `{items: ItemSummary[]}` |
 | GET | /items/:id | | `ItemDetail` |
@@ -73,6 +73,7 @@ Every event has `type`, `importance` (`info`, `notable`, `needs_owner`, `alarm`)
 | `item.attempts`, `item.attempt_won`, `item.attempt_failed` | info | Best of N |
 | `item.merge_conflict` | notable | A merge conflicted; the branch goes back to its session |
 | `item.merge_failed` | notable | A merge couldn't happen; the card comes back |
+| `item.moved` | info | An item went to another project before it started: the planner's pick (actor: the planner) or his `project:<id>` answer (actor `owner`). `data`: `from`, `to` |
 | `item.merge_checks_failed` | notable | He asked to merge unverified work, its checks ran first and failed, so it wasn't merged (`data`: `cmd`, `exit`). A merge card with the failing lines offers **Send it back to fix** (`fix`), **Merge anyway** (`merge_anyway`), **I'll look first** |
 | `item.checks_edited` | info | The change edits files the checks lean on (`data.files`: `[{path, why}]`). Said once per change; the merge card repeats it |
 | `checks.passed` | info | The checks passed (`data.before_merge: true` when they ran because he merged unverified work) |
