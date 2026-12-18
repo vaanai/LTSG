@@ -25,7 +25,8 @@ npm --prefix desk run dev       # → http://localhost:5173
 The dev server proxies `/api`, `/mcp` and `/health` to `HQ_BOX`
 (default `http://127.0.0.1:7420`).
 
-The mock (`dev/mock-server.mjs`, plain Node, no dependencies) has three
+The mock (`dev/mock-server.mjs`, plain Node, no dependencies; the data and
+behaviour are in `dev/mock-box.mjs`, shared with the demo build) has three
 projects (hq, pm, quiet), items in every state, open decisions of every risk
 type, runs with "ran as" (one with red warnings), a handoff, a diff, and an SSE
 stream that prints progress every few seconds. Asking in the command bar files
@@ -40,6 +41,22 @@ something to show. Item #58 rests on a Claude usage limit; #59 has a 65-file dif
 - `MOCK_NEWS_TICKS=0` turns the made-up news off; `MOCK_TICK_MS=500` speeds everything up.
  Once built, the mock also serves `desk/dist`, so
 `npm --prefix desk run build && npm --prefix desk run mock` → http://127.0.0.1:7420.
+
+## Demo (no box at all)
+
+```sh
+npm --prefix desk run demo         # builds desk/dist-demo and serves it → http://localhost:7421
+npm --prefix desk run build:demo   # just the build: put desk/dist-demo on any static host
+```
+
+The demo build runs the same fake box as the mock server *inside the page*
+(`dev/mock-box.mjs`, loaded by `src/demo/install.ts`): `fetch('/api/...')` and
+`EventSource('/api/stream')` are answered in the tab, with a little latency so
+pending states show. Routes live after a `#` and asset paths are relative, so
+`dist-demo/` works from any folder of any static host (GitHub Pages, `npx serve`).
+A calm ribbon says it's a demo; **Reset** starts it over (the fake box lives in
+the tab's memory, so a reload is a fresh box). The normal build never includes
+any of it: `VITE_DEMO` is only set by `--mode demo` (`.env.demo`).
 
 ## Build
 

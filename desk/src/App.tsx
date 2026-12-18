@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BrowserRouter, Link, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, HashRouter, Link, Route, Routes } from 'react-router-dom';
 import { api, errorText } from './api/client';
 import { ErrorLine, Loading } from './components/bits';
 import { Layout } from './components/Layout';
@@ -16,9 +16,13 @@ import { Settings } from './pages/Settings';
 import { Since } from './pages/Since';
 import { Team } from './pages/Team';
 
+// The box serves the desk with an SPA fallback, so real paths work there. The
+// demo build may sit on any static host, so it keeps the route after a #.
+const Router = import.meta.env.VITE_DEMO === '1' ? HashRouter : BrowserRouter;
+
 export function App() {
   return (
-    <BrowserRouter>
+    <Router>
       <Routes>
         <Route path="/login" element={<Login />} />
         <Route element={<Shell />}>
@@ -35,7 +39,7 @@ export function App() {
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>
-    </BrowserRouter>
+    </Router>
   );
 }
 

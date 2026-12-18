@@ -4,6 +4,7 @@ import type {
   Board, BatchAnswerResult, ControlAction, ControlResult, Decision, HqEvent, Item, ItemAction,
   ItemDetail, ItemSummary, LaunchOpts, LoginResult, Me, Project, Run, SettingsView, SinceView, TeamView,
 } from './types';
+import { appHref, currentPath } from '../lib/href';
 
 export class ApiError extends Error {
   status: number;
@@ -14,9 +15,9 @@ export class ApiError extends Error {
 }
 
 function goToLogin(): void {
-  if (location.pathname === '/login') return;
-  const back = location.pathname + location.search;
-  location.assign(`/login?next=${encodeURIComponent(back)}`);
+  const here = currentPath();
+  if (here.startsWith('/login')) return;
+  location.assign(appHref(`/login?next=${encodeURIComponent(here)}`));
 }
 
 async function request<T>(method: string, path: string, body?: unknown, opts: { text?: boolean } = {}): Promise<T> {

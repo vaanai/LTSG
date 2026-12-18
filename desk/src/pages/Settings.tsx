@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { api, errorText } from '../api/client';
 import { Loading, Section } from '../components/bits';
 import { useLive } from '../live/store';
+import { appHref } from '../lib/href';
 import { useUi } from '../lib/ui';
 
 export function Settings() {
@@ -45,7 +46,7 @@ export function Settings() {
               </span>
             )}
         </div>
-        <p className="row"><button className="btn btn-quiet btn-small" onClick={async () => { try { await api.logout(); } finally { location.assign('/login'); } }}>Sign out of the desk</button></p>
+        <p className="row"><button className="btn btn-quiet btn-small" onClick={async () => { try { await api.logout(); } finally { location.assign(appHref('/login')); } }}>Sign out of the desk</button></p>
         <p className="muted small">Pause stops anything new from starting; runs already going finish. Quiet has Grok Bot hold anything non-urgent.</p>
       </Section>
 
