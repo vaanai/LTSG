@@ -75,6 +75,9 @@ after(async () => {
   cleanup(dir);
 });
 
+const workRuns = async (id: number): Promise<any[]> =>
+  ((await box.client.item(id)).runs as any[]).filter(r => r.role === 'builder' || r.role === 'retry');
+
 test('a teammate\'s follow-up becomes its own item, is planned and is worked like any ask', async () => {
   const c = box.client;
   const parent = await c.launch({ project_id: 'demo', title: 'Change with a follow-up', body: 'mock:followup add a note' });
@@ -281,4 +284,44 @@ test('cancelling a split item cancels its pieces and clears their worktrees', as
   assert.equal(await c.stateOf(id), 'cancelled');
   const wts = sh(repo, 'worktree', 'list', '--porcelain');
   for (const k of kids) assert.doesNotMatch(wts, new RegExp(`/worktrees/demo/${k.id}\\b`));
+});
+
+test('the team tools keep work moving: file a linked piece, wake a failed item for a fresh try, keep the notes current', async () => {
+  const c = box.client;
+  // A failed item: tries ran out.
+  const stuck = await c.launch({ project_id: 'demo', title: 'Keeps failing', body: 'mock:fail add a note' });
+  await c.waitState(stuck, 'failed');
+  const before = (await workRuns(stuck)).length;
+  assert.equal(before, 4, 'four tries, then it gave up');
+
+  // Duet wakes it with a reason: a fresh count, and it runs again.
+  const woken = await c.tool(DUET, 'wake', { item_id: stuck, reason: 'the flaky dependency is fixed now' });
+  assert.equal(woken.failures, 0);
+  assert.ok(['queued', 'running'].includes(woken.state), woken.state);
+  await waitFor('it ran again', async () => (await workRuns(stuck)).length > before);
+  await c.waitState(stuck, 'failed'); // the practice failure is permanent
+  const ev = (await c.ok('GET', `/api/events?item_id=${stuck}&limit=300`)).events as any[];
+  assert.ok(ev.some(e => e.type === 'item.woken' && e.actor === 'duet' && /flaky dependency/.test(e.summary)));
+  assert.equal((await workRuns(stuck)).length, before + 4, 'a full fresh count of tries');
+
+  // Duet files a piece of work under it, linked.
+  const piece = await c.tool(DUET, 'file_item', { project_id: 'demo', title: 'Pin the flaky dependency', body: 'Pin it to 1.2.3.', parent_id: stuck });
+  assert.equal(piece.parent_id, stuck);
+  assert.equal(piece.source, 'duet', 'filed as Duet\'s');
+  assert.equal(piece.outside_text, 0, 'Duet\'s own words are not outside text');
+  await c.waitCard(piece.id, 'plan');
+  await c.ok('POST', `/api/items/${piece.id}/action`, { action: 'cancel' });
+
+  // Duet keeps the project notes current; the owner sees who, why and what changed.
+  const updated = await c.tool(DUET, 'update_project_notes', { project_id: 'demo', notes: 'Checks: test -f MOCK_NOTES.md\nFlaky: the dependency, pinned soon.', why: 'record the flaky dependency' });
+  assert.match(updated.notes, /Flaky/);
+  const notesEv = (await c.ok('GET', '/api/events?limit=300')).events.find((e: any) => e.type === 'project.notes_updated' && e.project_id === 'demo');
+  assert.equal(notesEv.actor, 'duet');
+  assert.match(notesEv.summary, /record the flaky dependency/);
+  assert.deepEqual(notesEv.data.added, ['Checks: test -f MOCK_NOTES.md', 'Flaky: the dependency, pinned soon.']);
+  const tooLong = await c.toolRaw(DUET, 'update_project_notes', { project_id: 'demo', notes: 'x'.repeat(5000), why: 'too much' });
+  assert.equal(tooLong.isError, true);
+  assert.match(tooLong.text, /too long|under 4000/);
+  assert.equal((await c.ok('GET', '/api/projects')).projects.find((p: any) => p.id === 'demo').notes, updated.notes, 'the long version was refused, the notes stand');
+  await c.ok('POST', `/api/items/${stuck}/action`, { action: 'cancel' });
 });
