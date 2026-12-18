@@ -248,3 +248,42 @@ test('Retry after Undo brings the whole change back when it merges again', async
   assert.equal(builds[0].resume_of, null, 'the redo starts a fresh session, not the merged branch\'s');
   assert.ok((d.notes as any[]).some(n => n.kind === 'context' && /Brought the undone change back/.test(n.body)));
 });
+
+// The box stops after making the redo's fresh worktree but before re-applying the
+// undone change. When it starts again the change still comes back.
+test('Retry after Undo still re-applies the change when the box stopped after making its worktree', async () => {
+  const c = box.client;
+  const redo = makeRepo(dir, 'redo-stop').repo;
+  writeFileSync(join(redo, 'MOCK_NOTES.md'), '# notes\n');
+  sh(redo, 'add', 'MOCK_NOTES.md');
+  sh(redo, 'commit', '-q', '-m', 'notes');
+  await c.ok('POST', '/api/projects', { id: 'redostop', name: 'Redo stop', repo_path: redo, checks: ['test -f MOCK_NOTES.md'] });
+  const id = await c.launch({ project_id: 'redostop', title: 'Undo then redo after a stop', body: 'add a note' });
+  await c.answer((await c.waitCard(id, 'merge')).id, 'merge');
+  await c.waitState(id, 'done');
+  const notes = (): string => sh(redo, 'show', 'main:MOCK_NOTES.md');
+  const original = notes().split('\n').find(l => l.startsWith(`- #${id} `))!;
+  await c.ok('POST', `/api/items/${id}/action`, { action: 'undo' });
+  await c.waitState(id, 'undone');
+
+  box.engine.stop();
+  try {
+    box.engine.itemAction(id, 'retry', null);
+    // What the box had done when it stopped: a fresh branch and worktree from main, nothing on it.
+    const wt = join(dir, `redo-stop-wt-${id}`);
+    const branch = `hq/${id}-redo-after-stop`;
+    sh(redo, 'worktree', 'add', '-q', '-b', branch, wt, 'main');
+    box.hq.store.updateItem(id, { branch, worktree: wt });
+  } finally {
+    box.engine.start();
+  }
+  await waitFor(`#${id} to land or give up`, async () => {
+    const d = await c.item(id);
+    if (['done', 'failed'].includes(d.item.state)) return true;
+    const card = (d.decisions ?? []).find((x: any) => x.kind === 'merge' && x.status === 'open');
+    if (card) await c.answer(card.id, 'merge');
+    return false;
+  }, 15_000, 50);
+  assert.equal(await c.stateOf(id), 'done');
+  assert.ok(notes().includes(original), 'the original change is back on main');
+});

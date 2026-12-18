@@ -649,7 +649,9 @@ export class Engine implements EngineApi {
     let item = this.item(itemId);
     const project = this.project(item.project_id);
     let next = this.getNext(itemId);
-    this.setNext(itemId, null);
+    // An undone change coming back stays asked for until it's re-applied on the new branch,
+    // so a box stopped in between still brings it back when the item starts again.
+    this.setNext(itemId, next?.redo ? next : null);
     const t = teammate(settings, next?.teammate ?? item.teammate) ?? firstBuilder(settings);
     if (!t) throw new Error('no teammate is switched on');
     const adapter = this.runner.adapterFor(t);
@@ -671,7 +673,11 @@ export class Engine implements EngineApi {
         if (!out.ok) throw new Error(`could not make a worktree: ${out.stderr.trim()}`);
         this.shareForRunner(project.repo_path!, out.path);
         item = this.set(itemId, { branch, worktree: out.path });
-        if (next?.redo) next = { ...next, body: `${next.body} ${await this.reapplyUndone(item, project, next.redo)}` };
+      }
+      // Re-applied once, on a branch that has nothing of its own yet (a start cut short
+      // after the worktree was made comes back here with the redo still asked for).
+      if (next?.redo && item.branch && await git.commitsAhead(project.repo_path!, project.default_branch, item.branch) === 0) {
+        next = { ...next, body: `${next.body} ${await this.reapplyUndone(item, project, next.redo)}` };
       }
       cwd = item.worktree;
     } else if (git.isRepo(project.repo_path)) {
@@ -685,6 +691,7 @@ export class Engine implements EngineApi {
       const r = runnerInUse(settings);
       if (r) shareDir(cwd, gidOf(r.group));
     }
+    if (next?.redo) this.setNext(itemId, null);
 
     const last = this.lastWorkRun(itemId);
     const retryText = loadPrompt('retry', this.opts.promptsDir);
