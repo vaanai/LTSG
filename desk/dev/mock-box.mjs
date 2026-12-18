@@ -36,6 +36,13 @@ export function createMockBox(opts = {}) {
   const clients = new Set();   // live stream listeners
   const deskRuns = new Set();  // runs started while the mock runs; these finish on their own
   const state = { paused: false, quiet: false, ownerSeenAt: minsAgo(200), lastVisitAt: minsAgo(250) };
+  // hq.db backups on disk (newest first) and the routing guidance from the last weekly look.
+  const dayName = d => `hq-${new Date(d).toISOString().slice(0, 10)}.db`;
+  const backups = EMPTY ? [] : [0, 1, 2].map(i => ({ name: dayName(Date.now() - i * 86_400_000), bytes: 2_150_000 - i * 41_000, at: minsAgo(60 * (8 + 24 * i)) }));
+  let routing = EMPTY ? null : {
+    text: '- change work: prefer Grok CLI on composer-2.5 at medium for small, reversible changes. 40 of 48 merged, none undone, a third of the cost.\n- research work: prefer Duet on opus at high. 11 of 12 answered.\n- Keep Claude on opus at xhigh for anything that touches money in PM.',
+    approved_at: minsAgo(60 * 24 * 3), decision_id: 12,
+  };
 
   const projects = EMPTY ? [] : [
     {
@@ -68,7 +75,7 @@ export function createMockBox(opts = {}) {
     const it = {
       id: nextItemId++, project_id: 'hq', parent_id: null, title: '', body: '', kind: 'change', state: 'new', source: 'owner',
       plan: null, teammate: null, model: null, effort: null, risks: [], outside_text: 0, branch: null, worktree: null,
-      session_ref: null, attempts: 0, failures: 0, merge_sha: null, result: null, priority: 0,
+      session_ref: null, attempts: 0, failures: 0, merge_sha: null, result: null, priority: 0, origin_id: null,
       created_at: minsAgo(30), updated_at: minsAgo(5), last_event_at: minsAgo(2),
       // mock-only fields used to build summaries
       _latest: '', _waiting: '', _diff: null,
@@ -119,6 +126,92 @@ export function createMockBox(opts = {}) {
     const ev = emit(e);
     ev.ts = minsAgo(minutesAgo);
     return ev;
+  }
+
+  // The merge card the box opens when he merged unverified work and its checks failed.
+  function checksFailedCard(it, minutesAgo = 0) {
+    for (const d of decisions) if (d.item_id === it.id && d.status === 'open' && ['merge', 'unverified'].includes(d.kind)) d.status = 'withdrawn';
+    const d = mkDecision({
+      item_id: it.id, project_id: it.project_id, kind: 'merge', group_key: 'merge', risk: 'reversible', default_key: null, created_at: minsAgo(minutesAgo),
+      question: `The checks failed on #${it.id}, so I didn't merge it. Merge anyway?`,
+      facts: [
+        'Failed: npm test (exit 1, 7s)',
+        'Last lines:',
+        ' ✓ desk/src/lib/format.test.ts (12)',
+        ' ✗ desk/src/pages/Login.test.tsx > shows the token field',
+        '   AssertionError: expected "Your key" to be "Token"',
+        '    at desk/src/pages/Login.test.tsx:18:31',
+        ' Test Files  1 failed | 11 passed (12)',
+        '      Tests  1 failed | 47 passed (48)',
+        'It was unverified because steps were refused during the run, so these checks are the only proof it works.',
+        'This change edits the tests the checks run: desk/src/pages/Login.test.tsx (a test file), package.json (its "scripts" changed). A pass here partly checks itself, so look at what changed in them.',
+      ].join('\n'),
+      options: [
+        { key: 'fix', label: 'Send it back to fix', effect: 'the failing output goes to the same session' },
+        { key: 'merge_anyway', label: 'Merge anyway', effect: 'merges into main without passing checks' },
+        { key: 'look', label: "I'll look first", effect: 'leaves it as it is' },
+      ],
+    });
+    it._waiting = 'you';
+    return d;
+  }
+
+  // A plan card. `pick` is how the project was chosen when he didn't name one.
+  function planCard(it, pick = null, why = '', minutesAgo = 0) {
+    const pname = projects.find(p => p.id === it.project_id)?.name ?? it.project_id;
+    const where = pick === 'planner' ? `In ${pname}: the planner picked it${why ? ` (${why})` : ''}, since you didn't name a project.`
+      : pick === 'guessed' ? `In ${pname}: a guess (the most recently active project), since you didn't name one and no planner could pick.` : '';
+    const pieces = it.plan?.pieces ?? [];
+    const facts = [where, it.plan?.summary ?? '', ...pieces.map(p => `${teammateName(p.teammate)} (${p.model}, ${p.effort}): ${p.title}. Done when ${p.done_when}`), it.plan?.estimate ? `Estimate: ${it.plan.estimate}` : ''].filter(Boolean).join('\n');
+    const elsewhere = pick ? projects.filter(p => p.id !== it.project_id).slice(0, 4).map(p => ({ key: `project:${p.id}`, label: `Put it in ${p.name}`, effect: 'the planner plans it again there' })) : [];
+    return mkDecision({
+      item_id: it.id, project_id: it.project_id, kind: 'plan', group_key: 'plan', risk: 'reversible', default_key: 'go', created_at: minsAgo(minutesAgo),
+      timeout_at: pick === 'guessed' ? null : minsFromNow(2),
+      question: pick ? `In ${pname}: go ahead with ${it.title}?` : `Go ahead with: ${it.title}?`, facts,
+      options: [
+        { key: 'go', label: 'Go', effect: 'the team starts on it' },
+        { key: 'edit', label: 'Change the plan', effect: 'your note goes to the planner' },
+        { key: 'answer', label: 'Just answer', effect: 'treat it as a question' },
+        ...elsewhere,
+      ],
+    });
+  }
+
+  // The weekly look at who does what, as one card (or a quiet line when nothing would change).
+  let lookItem = null;
+  function weeklyLook(via) {
+    for (const d of decisions) if (d.group_key === 'routing' && d.status === 'open') {
+      d.status = 'withdrawn';
+      emit({ type: 'decision.withdrawn', summary: `No longer needed: ${d.question} (a newer weekly look replaced it)`, data: { decision_id: d.id } });
+    }
+    lookItem = mkItem({ project_id: 'hq', title: 'Weekly look at who does what', body: 'The planner reads the team record and proposes changes.', kind: 'research', state: 'done', teammate: 'claude', model: 'opus', effort: 'high', source: 'system', created_at: now(), updated_at: now(), result: 'Proposed two changes; see the card.' });
+    const d = mkDecision({
+      item_id: lookItem.id, project_id: 'hq', kind: 'other', group_key: 'routing', asked_by: 'claude', default_key: null, risk: 'reversible', created_at: now(),
+      question: 'Change who gets which work? 2 suggestions from this week\'s look',
+      facts: [
+        'Grok CLI on Composer keeps landing small changes cheaply; Grok 4.7 is better spent on UI work. Research stays with Duet.',
+        '- change work to Grok CLI on composer-2.5 at medium: 40 of 48 merged, none undone, $0.31 a run against $0.88.',
+        '- hunt work to Claude on opus at xhigh: both Friday bugs were found by Claude; Grok 4.7 missed one twice.',
+        'The record, last 7 days:',
+        '- Grok CLI · composer-2.5 · change: 48 runs, 40 merged, 0 undone, $0.31, 14m',
+        '- Grok Build · grok-4.7 · change: 44 runs, 31 merged, 1 undone, $0.88, 22m',
+        '- Claude · opus · change: 31 runs, 22 merged, 1 undone, $3.12, 48m',
+      ].join('\n'),
+      options: [
+        { key: 'approve', label: 'Use this from now on', effect: 'the planner reads it every time it plans, until a later look replaces it' },
+        { key: 'skip', label: 'Skip it', effect: 'nothing changes' },
+      ],
+    });
+    emit({ type: 'decision.opened', project_id: 'hq', item_id: lookItem.id, actor: 'claude', importance: 'needs_owner', summary: d.question, data: { decision_id: d.id, via } });
+  }
+
+  function backUp(scheduled = false) {
+    const at = now();
+    const name = scheduled ? dayName(Date.now()) : `hq-${at.slice(0, 10)}-${at.slice(11, 19).replace(/:/g, '')}.db`;
+    const b = { name, bytes: 2_150_000 + items.length * 900, at };
+    backups.unshift(b);
+    const removed = backups.length > 14 ? backups.splice(14).length : 0;
+    emit({ type: 'backup.done', actor: scheduled ? 'box' : 'owner', summary: `Backed up the box's memory to ${name} (${(b.bytes / 1048576).toFixed(1)} MB, ${items.length} items)`, data: { path: `data/backups/${name}`, bytes: b.bytes, items: items.length, removed, scheduled } });
   }
 
   const DIFF_42 = `diff --git a/desk/src/pages/Deck.tsx b/desk/src/pages/Deck.tsx
@@ -318,6 +411,29 @@ index 11aa22b..33cc44d 100644
     mkNote({ project_id: 'pm', author: 'claude', kind: 'lesson', body: 'Replays on the frozen week take ~40 min at xhigh; start them first, write code while they run.', created_at: minsAgo(600) });
     mkNote({ project_id: 'quiet', author: 'claude', kind: 'lesson', body: 'Play review wants the disclosure on its own screen, not a dialog.', created_at: minsAgo(330) });
 
+    // Merged unverified work: its checks ran first and failed, so a card asks "merge anyway?".
+    // It also edits the test its checks run.
+    u.title = 'Login screen polish'; u._latest = 'checks failed before merging: npm test';
+    mkNote({ project_id: 'hq', item_id: u.id, author: 'box', kind: 'check', body: 'This change edits the tests the checks run: desk/src/pages/Login.test.tsx (a test file), package.json (its "scripts" changed). A pass here partly checks itself, so look at what changed in them.', created_at: minsAgo(30) });
+    mkNote({ project_id: 'hq', item_id: u.id, author: 'box', kind: 'check', body: 'Before merging (it was unverified):\n$ npm run typecheck\n✓ (4.0s)\n$ npm test\n✗ exit 1 (7.2s)\n  FAIL desk/src/pages/Login.test.tsx > shows the token field\n  Expected: "Token"  Received: "Your key"', created_at: minsAgo(6) });
+    checksFailedCard(u, 6);
+
+    // Checks held for the runner: the work is done, the checks wait for sudo to start them.
+    const hc = mkItem({ project_id: 'quiet', title: 'Tester feedback form', body: 'A short in-app form for the 12 testers.', state: 'checking', teammate: 'grok-cli', model: 'composer-2.5', effort: 'medium', attempts: 1, branch: 'hq/61-feedback', created_at: minsAgo(35), _waiting: 'checks', _latest: '' });
+    hc._latest = `#${hc.id}'s checks wait until the box can run them as hq-runner: sudo: a password is required`;
+    mkRun({ item_id: hc.id, project_id: 'quiet', teammate: 'grok-cli', adapter: 'grok-cli', model_requested: 'composer-2.5', effort_requested: 'medium', status: 'succeeded', started_at: minsAgo(33), ended_at: minsAgo(14), cost_usd: 0.22, turns: 17, ran_as: { model: 'composer-2.5', effort: 'medium', user: 'hq-runner', warnings: [] }, handoff: { did: 'Added a 3-question feedback form behind the settings menu.', evidence: 'Unit tests pass locally (12/12).', not_done: '', unsure: 'Whether testers find it in settings.', next: 'Link it from the pause screen.', review_wanted: false } });
+
+    // A follow-up filed from #42, pointing back at it.
+    const fu = mkItem({ project_id: 'hq', title: 'Swipe cards on the phone', body: 'Right = default, left = not now.', source: 'teammate', state: 'queued', teammate: 'grok-cloud', model: 'grok-4.7', effort: 'high', origin_id: b.id, created_at: minsAgo(139), _waiting: 'a free slot' });
+    void fu;
+
+    // An ask that named no project: the box had to guess (no planner could run).
+    const gq = mkItem({ project_id: 'quiet', title: 'Weekly digest of tester notes', body: 'Send me a weekly digest of what testers said.', state: 'waiting_owner', created_at: minsAgo(7), _waiting: 'you (plan)',
+      plan: { kind: 'change', summary: 'One piece: a weekly job that gathers tester notes into one short email to you.', estimate: '~1h, ~$2', project_id: 'quiet', project_pick: 'guessed', pieces: [
+        { title: 'Weekly tester digest', teammate: 'claude', model: 'sonnet', effort: 'high', brief: 'Collect tester notes from the week; one email, plain.', done_when: 'A digest arrives Monday with last week\'s notes.', risks: [] },
+      ] } });
+    planCard(gq, 'guessed', '', 6);
+
     // A little history for the timeline.
     for (const it of items) {
       seedEvent({ type: 'item.created', project_id: it.project_id, item_id: it.id, actor: it.source === 'owner' ? 'owner' : it.source, summary: `#${it.id} filed: ${it.title}` }, (Date.now() - Date.parse(it.created_at)) / 60000);
@@ -329,6 +445,15 @@ index 11aa22b..33cc44d 100644
     seedEvent({ type: 'item.attempt_failed', project_id: 'pm', item_id: c.id, summary: `#${c.id} try 1 didn't land: checks failed: npm test` }, 180);
     seedEvent({ type: 'item.stuck', project_id: 'pm', item_id: c.id, summary: '#43 has been quiet for 52m', importance: 'notable' }, 2);
     seedEvent({ type: 'run.progress', project_id: 'pm', item_id: a.id, actor: 'claude', summary: 'Claude Code: replay 61%: scoring 2026-12-08', data: { role: 'builder' } }, 1);
+    seedEvent({ type: 'item.checks_edited', project_id: 'hq', item_id: u.id, summary: `#${u.id} edits the tests its checks run (2 files)`, data: { files: [{ path: 'desk/src/pages/Login.test.tsx', why: 'a test file' }, { path: 'package.json', why: 'its "scripts" changed' }] } }, 30);
+    seedEvent({ type: 'item.checking', project_id: 'hq', item_id: u.id, actor: 'owner', summary: `Running the checks on #${u.id} before merging it, since it was never verified: npm run typecheck && npm test`, data: { before_merge: true } }, 7);
+    seedEvent({ type: 'item.merge_checks_failed', project_id: 'hq', item_id: u.id, importance: 'notable', summary: `Didn't merge #${u.id}: the checks failed (npm test)`, data: { cmd: 'npm test', exit: 1 } }, 6);
+    seedEvent({ type: 'item.checking', project_id: 'quiet', item_id: hc.id, summary: `Checking #${hc.id}: ./gradlew test && ./gradlew lint` }, 14);
+    seedEvent({ type: 'item.waiting', project_id: 'quiet', item_id: hc.id, summary: hc._latest, data: { checks_held: true } }, 13);
+    seedEvent({ type: 'runner.unavailable', importance: 'alarm', summary: 'Teammates can\'t start as hq-runner: sudo: a password is required. Their work waits.', data: { user: 'hq-runner' } }, 13);
+    seedEvent({ type: 'item.created', project_id: 'hq', item_id: fu.id, actor: 'grok-cloud', summary: `#${fu.id} filed as a follow-up of #${b.id}: ${fu.title}` }, 139);
+    seedEvent({ type: 'backup.done', summary: `Backed up the box's memory to ${backups[0]?.name} (2.1 MB, ${items.length} items)`, data: { path: `data/backups/${backups[0]?.name}`, bytes: backups[0]?.bytes, scheduled: true } }, 60 * 8);
+    seedEvent({ type: 'routing.approved', actor: 'owner', summary: 'You approved the weekly look: the planner reads it every plan from now on', data: { guidance: routing?.text } }, 60 * 24 * 3);
   }
   if (!EMPTY) seed();
 
@@ -401,6 +526,7 @@ index 11aa22b..33cc44d 100644
       events: events.filter(e => e.item_id === id).slice().reverse().slice(0, 200),
       notes: notes.filter(n => n.item_id === id),
       decisions: decisions.filter(d => d.item_id === id),
+      follow_ups: items.filter(c => c.origin_id === id).map(summary),
       diffstat,
     };
   }
@@ -421,6 +547,7 @@ index 11aa22b..33cc44d 100644
       })),
       record,
       lessons: notes.filter(n => n.kind === 'lesson').sort((a, b) => b.id - a.id),
+      routing,
     };
   }
 
@@ -486,8 +613,40 @@ index 11aa22b..33cc44d 100644
     d.answered_at = now();
     const label = d.options.find(o => o.key === key)?.label ?? key;
     emit({ type: 'decision.answered', project_id: d.project_id, item_id: d.item_id, actor: 'owner', summary: `You answered "${d.question}": ${label}`, data: { decision_id: d.id, key } });
+    if (d.group_key === 'routing') {
+      if (key === 'approve') {
+        const changes = d.facts.split('\n').filter(l => l.startsWith('- ') && !/ runs, /.test(l));
+        routing = { text: [...changes, note ? `From you: ${note}` : ''].filter(Boolean).join('\n'), approved_at: now(), decision_id: d.id };
+        emit({ type: 'routing.approved', actor: 'owner', summary: 'You approved the weekly look: the planner reads it every plan from now on', data: { guidance: routing.text } });
+      } else emit({ type: 'routing.skipped', actor: 'owner', summary: 'You skipped the weekly look; nothing changed' });
+      return;
+    }
     const it = items.find(i => i.id === d.item_id);
     if (!it) return;
+    if (key.startsWith('project:')) {
+      const to = key.slice('project:'.length);
+      const from = it.project_id;
+      it.project_id = to;
+      if (it.plan) { it.plan.project_id = to; delete it.plan.project_pick; }
+      emit({ type: 'item.moved', project_id: to, item_id: it.id, actor: 'owner', summary: `#${it.id} moved to ${projects.find(p => p.id === to)?.name ?? to}; the planner plans it again there`, data: { from, to } });
+      setState(it, 'planning', 'planner reading the project brief');
+      it._waiting = 'the planner';
+      later(() => {
+        if (it.state !== 'planning') return;
+        setState(it, 'waiting_owner', '');
+        it._waiting = 'you (plan)';
+        const nd = planCard(it);
+        emit({ type: 'decision.opened', project_id: it.project_id, item_id: it.id, actor: 'claude', summary: `Plan ready for #${it.id}`, importance: 'needs_owner', data: { decision_id: nd.id } });
+      }, 2500);
+      return;
+    }
+    if (key === 'merge_anyway') { doMerge(it, true); return; }
+    if (key === 'fix') {
+      mkNote({ project_id: it.project_id, item_id: it.id, author: 'box', kind: 'owner', body: 'Sent back with the failing checks: npm test (exit 1).' });
+      startRun(it, { role: 'retry' });
+      return;
+    }
+    if (key === 'look') return;  // stays as it is
     if (d.kind === 'plan' && key === 'go') {
       const pieces = it.plan?.pieces ?? [];
       if (pieces[0]) { it.teammate = pieces[0].teammate; it.model = pieces[0].model; it.effort = pieces[0].effort; }
@@ -508,7 +667,20 @@ index 11aa22b..33cc44d 100644
     }
   }
 
-  function doMerge(it) {
+  function doMerge(it, anyway = false) {
+    if (it.state === 'unverified' && !anyway) {
+      // Never verified: the checks run first, and in the mock they fail (the test was edited).
+      emit({ type: 'item.checking', project_id: it.project_id, item_id: it.id, actor: 'owner', summary: `Running the checks on #${it.id} before merging it, since it was never verified: npm run typecheck && npm test`, data: { before_merge: true } });
+      it._latest = 'running the checks before merging';
+      later(() => {
+        if (it.state !== 'unverified') return;
+        it._latest = 'checks failed before merging: npm test';
+        emit({ type: 'item.merge_checks_failed', project_id: it.project_id, item_id: it.id, importance: 'notable', summary: `Didn't merge #${it.id}: the checks failed (npm test)`, data: { cmd: 'npm test', exit: 1 } });
+        const d = checksFailedCard(it);
+        emit({ type: 'decision.opened', project_id: it.project_id, item_id: it.id, importance: 'needs_owner', summary: d.question, data: { decision_id: d.id } });
+      }, 1800);
+      return;
+    }
     setState(it, 'done', '');
     it.merge_sha = Math.random().toString(16).slice(2, 9);
     it.result = 'Merged to main.';
@@ -519,6 +691,10 @@ index 11aa22b..33cc44d 100644
   function itemAction(it, action, note) {
     switch (action) {
       case 'merge': doMerge(it); break;
+      case 'merge_anyway':
+        if (!['unverified', 'review', 'waiting_owner'].includes(it.state)) throw httpError(409, `#${it.id} is ${it.state}; nothing to merge`);
+        doMerge(it, true);
+        break;
       case 'changes':
         mkNote({ project_id: it.project_id, item_id: it.id, author: 'owner', kind: 'owner', body: note ?? '' });
         for (const d of decisions) if (d.item_id === it.id && d.status === 'open') d.status = 'withdrawn';
@@ -554,8 +730,10 @@ index 11aa22b..33cc44d 100644
 
   function ask(text, project_id) {
     const question = /\?\s*$/.test(text.trim());
+    const named = project_id ?? projects.find(p => new RegExp(`\\b${p.id}\\b|${p.name.split(' ')[0]}`, 'i').test(text))?.id;
+    const picked = named ? null : (/quiet|tester|play|pause/i.test(text) ? 'quiet' : /score|scorer|replay|pm\b|trade/i.test(text) ? 'pm' : 'hq');
     const it = mkItem({
-      project_id: project_id ?? 'hq', title: text.split('\n')[0].slice(0, 80), body: text, state: 'planning', kind: question ? 'question' : 'change',
+      project_id: named ?? picked ?? 'hq', title: text.split('\n')[0].slice(0, 80), body: text, state: 'planning', kind: question ? 'question' : 'change',
       teammate: 'claude', model: 'opus', effort: 'high', created_at: now(), updated_at: now(), last_event_at: now(), _latest: 'planner reading the project brief', _waiting: 'the planner',
     });
     emit({ type: 'item.created', project_id: it.project_id, item_id: it.id, actor: 'owner', summary: `#${it.id} filed: ${it.title}` });
@@ -575,14 +753,12 @@ index 11aa22b..33cc44d 100644
       it.plan = {
         kind: 'change', summary: `One piece for Grok 4.7 high (UI-shaped, reversible). Starts on its own in 2 min unless you answer.`, estimate: '~40 min, ~$1',
         pieces: [{ title: it.title, teammate: 'grok-cloud', model: 'grok-4.7', effort: 'high', brief: text, done_when: 'Works on phone and laptop; checks green.', risks: [] }],
+        ...(picked ? { project_id: picked, project_pick: 'planner', project_why: picked === 'hq' ? 'it is about the desk' : picked === 'quiet' ? 'it is about the app and its testers' : 'it is about the scorer' } : {}),
       };
       setState(it, 'waiting_owner', '');
       it._waiting = 'you (plan)';
-      const d = mkDecision({
-        item_id: it.id, project_id: it.project_id, kind: 'plan', question: `Go with the plan for "${it.title}"?`, facts: '1 piece · Grok 4.7 high · ~40 min, ~$1.',
-        options: [{ key: 'go', label: 'Go' }, { key: 'edit', label: 'Edit plan' }, { key: 'answer', label: 'Just answer' }], default_key: 'go', risk: 'reversible',
-        timeout_at: minsFromNow(2), created_at: now(),
-      });
+      if (picked) emit({ type: 'item.moved', project_id: it.project_id, item_id: it.id, actor: 'claude', summary: `The planner put #${it.id} in ${projects.find(p => p.id === picked)?.name ?? picked} (${it.plan.project_why})`, data: { from: null, to: picked } });
+      const d = planCard(it, picked ? 'planner' : null, it.plan.project_why ?? '');
       emit({ type: 'decision.opened', project_id: it.project_id, item_id: it.id, actor: 'claude', summary: `Plan ready for #${it.id}`, importance: 'needs_owner', data: { decision_id: d.id } });
     }, 3500);
     return it;
@@ -641,7 +817,7 @@ index 11aa22b..33cc44d 100644
       if (EMPTY && !projects.length) return;
       const parent = items.find(i => i.state === 'review') ?? items[0];
       if (!parent) return;
-      const it = mkItem({ project_id: parent.project_id, parent_id: null, title: 'Follow-up: add a test for the empty deck', body: 'Spotted while building the deck keys.', source: 'teammate', state: 'queued', teammate: 'grok-cli', model: 'composer-2.5', effort: 'medium', created_at: now(), updated_at: now(), _waiting: 'a free slot' });
+      const it = mkItem({ project_id: parent.project_id, parent_id: null, origin_id: parent.id, title: 'Follow-up: add a test for the empty deck', body: 'Spotted while building the deck keys.', source: 'teammate', state: 'queued', teammate: 'grok-cli', model: 'composer-2.5', effort: 'medium', created_at: now(), updated_at: now(), _waiting: 'a free slot' });
       emit({ type: 'item.created', project_id: it.project_id, item_id: it.id, actor: 'grok-cloud', importance: 'notable', summary: `New follow-up from Grok Build: ${it.title}` });
     },
     () => {
@@ -826,11 +1002,17 @@ index 11aa22b..33cc44d 100644
       case 'quiet': state.quiet = true; break;
       case 'normal': state.quiet = false; break;
       case 'restart': break;
+      case 'backup': later(() => backUp(false), 800); break;
+      case 'weekly_look': later(() => weeklyLook('owner'), 1500); break;
       default: throw httpError(400, 'unknown action');
     }
     emit({ type: `control.${body.action}`, actor: 'owner', summary: `You chose ${body.action}`, importance: body.action === 'pause' ? 'notable' : 'info' });
     return { paused: state.paused, quiet: state.quiet };
   });
+  route('GET', '/api/backups', () => ({
+    dir: '/srv/hq/app/data/backups', enabled: true, time: '03:30', keep: 14,
+    backups: backups.map(b => ({ ...b })), failed_at: null,
+  }));
   route('GET', '/api/events', ({ query }) => {
     let list = events.slice().reverse();
     if (query.get('after_id')) list = list.filter(e => e.id > Number(query.get('after_id')));

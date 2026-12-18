@@ -169,3 +169,13 @@ export function loginText(err: string | null | undefined): string {
 export function isLoginWait(waitingOn: string | null | undefined): boolean {
   return !!waitingOn && /needs signing in/i.test(waitingOn);
 }
+
+// 12_345_678 → "11.8 MB".
+export function bytes(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return '—';
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}

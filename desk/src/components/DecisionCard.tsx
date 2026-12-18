@@ -15,8 +15,9 @@ import { RiskTag } from './bits';
 // Answer a card: it leaves the board at once, comes back if the box says no.
 export function useAnswer() {
   const { setBoard, refreshBoard } = useLive();
-  const { toast } = useUi();
-  return useCallback(async (d: Decision, key: string, note?: string) => {
+  const { toast, confirm } = useUi();
+  return useCallback(async (d: Decision, key: string, note?: string, confirmed = false) => {
+    if (key === 'merge_anyway' && !confirmed && !(await confirmMergeAnyway(confirm, d))) return false;
     const label = d.options.find(o => o.key === key)?.label ?? key;
     setBoard(b => ({ ...b, needs_you: b.needs_you.filter(x => x.id !== d.id) }));
     try {
@@ -29,7 +30,22 @@ export function useAnswer() {
     } finally {
       refreshBoard();
     }
-  }, [setBoard, refreshBoard, toast]);
+  }, [setBoard, refreshBoard, toast, confirm]);
+}
+
+// Merging work whose checks failed is his deliberate call: one more look first.
+type ConfirmFn = ReturnType<typeof useUi>['confirm'];
+function confirmMergeAnyway(confirm: ConfirmFn, d: Decision): Promise<boolean> {
+  return confirm({
+    title: d.item_id ? `Merge #${d.item_id} without passing checks?` : 'Merge without passing checks?',
+    body: 'It goes into the main branch as it is, failing checks and all. Undo stays one tap away on the item.',
+    ok: 'Merge anyway', danger: true,
+  });
+}
+
+// The answers shown as the card's main buttons (project moves sit in their own row).
+export function mainOptions(d: Decision) {
+  return d.options.filter(o => !o.key.startsWith('project:'));
 }
 
 // A short beat for the leaving animation; none when motion is reduced.
@@ -53,10 +69,13 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState<string | null>(null);  // the answer on its way
 
+  const { confirm } = useUi();
   const act = async (key: string) => {
+    // Merging work whose checks failed is his deliberate call: one more look first.
+    if (key === 'merge_anyway' && !(await confirmMergeAnyway(confirm, d))) return;
     setBusy(key);
     await settle();  // the card eases out first, so the answer is felt, not just gone
-    const ok = await answer(d, key, note.trim() || undefined);
+    const ok = await answer(d, key, note.trim() || undefined, true);
     if (!ok) setBusy(null);
   };
 
@@ -64,7 +83,7 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
     if (!row || busy || e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.key === 'y' && d.default_key) { e.preventDefault(); focusNeighbourRow(e.currentTarget); act(d.default_key); return; }
     if (/^[1-9]$/.test(e.key)) {
-      const o = d.options[Number(e.key) - 1];
+      const o = mainOptions(d)[Number(e.key) - 1];
       if (o) { e.preventDefault(); focusNeighbourRow(e.currentTarget); act(o.key); }
       return;
     }
@@ -72,6 +91,9 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
   };
 
   const def = d.options.find(o => o.key === d.default_key);
+  const where = planWhere(d);
+  const main = mainOptions(d);
+  const moveOptions = d.options.filter(o => o.key.startsWith('project:'));
   const timer = d.timeout_at && d.risk === 'reversible' && def ? until(d.timeout_at, now) : '';
 
   return (
@@ -89,22 +111,30 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
         {d.asked_by && d.asked_by !== 'box' && <span className="muted">asked by {d.asked_by}</span>}
         <time className="muted push" dateTime={d.created_at} title={fullTime(d.created_at)}>{when(d.created_at, now)}</time>
       </div>
-      <h3 className="decision-q">{d.question}</h3>
-      {d.facts && <p className="decision-facts">{d.facts}</p>}
+      {where && (
+        <p className="decision-where">
+          <span className="muted">In</span> <b>{where.project}</b>
+          {where.pick === 'guessed' && <span className="tag tag-amber" title="You didn't name a project and no planner could pick, so the box went with the most recently active one">guessed</span>}
+          {where.pick === 'planner' && <span className="muted small">the planner picked it{where.why ? ` (${where.why})` : ''}</span>}
+        </p>
+      )}
+      <h3 className="decision-q">{where ? where.rest : d.question}</h3>
+      <Facts d={d} skipWhere={!!where} />
       <div className="decision-options" role="group" aria-label="Answers">
-        {d.options.map((o, i) => {
+        {main.map((o, i) => {
           const isDef = o.key === d.default_key;
+          const deliberate = o.key === 'merge_anyway';
           return (
             <button
               key={o.key}
-              className={`btn ${isDef ? 'btn-primary' : ''}`}
+              className={`btn ${isDef ? 'btn-primary' : ''}${deliberate ? ' btn-deliberate' : ''}`}
               disabled={!!busy}
               aria-busy={busy === o.key || undefined}
               onClick={() => act(o.key)}
               title={o.effect || undefined}
             >
               {big ? <span className="opt-num" aria-hidden>{i + 1}</span> : row && <span className="opt-num opt-num-row" aria-hidden>{i + 1}</span>}
-              {o.label}
+              {o.label}{deliberate && '…'}
               {isDef && <span className="default-mark" aria-label="default">default</span>}
             </button>
           );
@@ -113,9 +143,19 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
           {noteOpen ? 'No note' : '+ note'}
         </button>
       </div>
-      {big && d.options.some(o => o.effect) && (
+      {moveOptions.length > 0 && (
+        <div className="decision-move" role="group" aria-label="Put it in another project">
+          <span className="muted small">Put it in…</span>
+          {moveOptions.map(o => (
+            <button key={o.key} className="btn btn-small btn-quiet" disabled={!!busy} aria-busy={busy === o.key || undefined} onClick={() => act(o.key)} title={o.effect || undefined}>
+              {o.label.replace(/^Put it in\s+/i, '')}
+            </button>
+          ))}
+        </div>
+      )}
+      {big && main.some(o => o.effect) && (
         <ul className="effects">
-          {d.options.filter(o => o.effect).map(o => <li key={o.key}><b>{o.label}:</b> {o.effect}</li>)}
+          {main.filter(o => o.effect).map(o => <li key={o.key}><b>{o.label}:</b> {o.effect}</li>)}
         </ul>
       )}
       {noteOpen && (
@@ -135,6 +175,71 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true,
         {showItemLink && d.item_id && <Link className="btn-link" to={`/items/${d.item_id}`}>Open item #{d.item_id} →</Link>}
       </div>
     </article>
+  );
+}
+
+// Plan cards for an ask that named no project: "In PM: go ahead with …?" and a
+// first facts line saying who picked it. The project goes up top, plainly.
+export function planWhere(d: Decision): { project: string; rest: string; pick: 'planner' | 'guessed' | null; why: string } | null {
+  if (d.kind !== 'plan') return null;
+  const m = d.question.match(/^In (.+?): (.+)$/);
+  if (!m) return null;
+  const first = d.facts.split('\n')[0] ?? '';
+  const pick = /^In .+?: a guess\b/.test(first) ? 'guessed' : /^In .+?: the planner picked it/.test(first) ? 'planner' : null;
+  const why = pick === 'planner' ? (first.match(/the planner picked it \((.+)\), since/)?.[1] ?? '') : '';
+  const rest = m[2].charAt(0).toUpperCase() + m[2].slice(1);
+  return { project: m[1], rest, pick, why };
+}
+
+// The merge card after failed checks: "Failed: cmd (exit 1, 12s)", "Last lines:" and the
+// tail, then plain lines (and the line about a change editing its own checks).
+export function parseChecksFailed(facts: string): { failed: string; tail: string; rest: string[]; edits: string } | null {
+  const lines = facts.split('\n');
+  const failed = lines[0]?.match(/^Failed: (.+)$/)?.[1];
+  const at = lines.findIndex(l => /^Last lines:\s*$/.test(l));
+  if (!failed || at === -1) return null;
+  const end = lines.findIndex((l, i) => i > at && (/^It was unverified because/.test(l) || /^This change edits the tests/.test(l)));
+  const tail = lines.slice(at + 1, end === -1 ? undefined : end).join('\n').replace(/\s+$/, '');
+  const after = end === -1 ? [] : lines.slice(end).filter(l => l.trim());
+  const edits = after.find(l => /^This change edits the tests/.test(l)) ?? '';
+  return { failed, tail, rest: after.filter(l => l !== edits), edits };
+}
+
+// Facts, read well: lines as lines, "- " runs as lists (routing cards list their
+// changes this way), and a failed-checks tail in monospace.
+function Facts({ d, skipWhere }: { d: Decision; skipWhere: boolean }) {
+  if (!d.facts) return null;
+  const failed = d.kind === 'merge' ? parseChecksFailed(d.facts) : null;
+  if (failed) {
+    return (
+      <div className="decision-facts facts-failed">
+        <p><span className="bad-text">✗</span> <code>{failed.failed}</code></p>
+        {failed.tail && <pre className="facts-tail" aria-label="Last lines of the failing check">{failed.tail}</pre>}
+        {failed.rest.map((l, i) => <p key={i}>{l}</p>)}
+        {failed.edits && <p className="facts-edits"><span className="tag tag-quiet-warn">edits its own checks</span> {failed.edits.replace(/^This change edits the tests the checks run:\s*/, '')}</p>}
+      </div>
+    );
+  }
+  let lines = d.facts.split('\n');
+  if (skipWhere && /^In .+?: /.test(lines[0] ?? '')) lines = lines.slice(1);
+  const blocks: ({ list: string[] } | { p: string })[] = [];
+  for (const l of lines) {
+    if (!l.trim()) continue;
+    const m = l.match(/^\s*[-•]\s+(.*)$/);
+    const last = blocks[blocks.length - 1];
+    if (m) { if (last && 'list' in last) last.list.push(m[1]); else blocks.push({ list: [m[1]] }); }
+    else blocks.push({ p: l });
+  }
+  if (blocks.length === 1 && 'p' in blocks[0]) return <p className="decision-facts">{blocks[0].p}</p>;
+  const editsLine = (t: string) => /^This change edits the tests/.test(t);
+  return (
+    <div className={`decision-facts${d.group_key === 'routing' ? ' facts-routing' : ''}`}>
+      {blocks.map((b, i) => ('list' in b
+        ? <ul key={i} className="facts-list">{b.list.map((x, j) => <li key={j}>{x}</li>)}</ul>
+        : editsLine(b.p)
+          ? <p key={i} className="facts-edits"><span className="tag tag-quiet-warn">edits its own checks</span> {b.p.replace(/^This change edits the tests the checks run:\s*/, '')}</p>
+          : <p key={i}>{b.p}</p>))}
+    </div>
   );
 }
 

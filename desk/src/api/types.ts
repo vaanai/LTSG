@@ -69,6 +69,11 @@ export interface Plan {
   pieces: PlanPiece[];
   needs_owner?: string;
   estimate?: string;
+  project_id?: string;    // the project the planner put it in, when he didn't name one
+  project_why?: string;   // the planner's reason, in a few words
+  // How the project was chosen when he didn't name one: the planner read the ask
+  // ("planner"), or no planner could run and the box guessed ("guessed").
+  project_pick?: 'planner' | 'guessed';
 }
 
 export interface Item {
@@ -97,6 +102,9 @@ export interface Item {
   created_at: string;
   updated_at: string;
   last_event_at: string;
+  // The item this follow-up grew out of (independent work, never cancelled with it).
+  // Optional here so a box from before it still reads.
+  origin_id?: number | null;
 }
 
 export interface RanAs {
@@ -256,6 +264,7 @@ export interface ItemDetail {
   events: HqEvent[];
   notes: Note[];
   decisions: Decision[];
+  follow_ups?: ItemSummary[];  // items that grew out of this one (origin_id = its id); absent on older boxes
   diffstat: { files: { path: string; added: number; removed: number }[]; summary: string } | null;
 }
 
@@ -325,6 +334,8 @@ export interface TeamView {
   teammates: (TeammateConfig & { active_runs: number; queued: number })[];
   record: RecordRow[];
   lessons: Note[];
+  // The routing guidance he approved from a weekly look (the planner reads it every plan).
+  routing?: { text: string; approved_at: string; decision_id: number } | null;
 }
 
 export interface SinceView {
@@ -347,8 +358,8 @@ export interface LaunchOpts {
   kind?: 'change' | 'research';
 }
 
-export type ItemAction = 'merge' | 'changes' | 'undo' | 'retry' | 'cancel' | 'reply' | 'raise' | 'lower' | 'stop';
-export type ControlAction = 'pause' | 'resume' | 'quiet' | 'normal' | 'restart';
+export type ItemAction = 'merge' | 'merge_anyway' | 'changes' | 'undo' | 'retry' | 'cancel' | 'reply' | 'raise' | 'lower' | 'stop';
+export type ControlAction = 'pause' | 'resume' | 'quiet' | 'normal' | 'restart' | 'backup' | 'weekly_look';
 
 // ---- docs/CONTRACT-REQUESTS.md / docs/API.md ----
 
@@ -377,3 +388,16 @@ export interface SettingsView {
   settings: Settings;
   secrets_set: Record<string, boolean>;
 }
+
+// GET /api/backups: the hq.db copies on disk, newest first.
+export interface BackupsView {
+  dir: string;
+  enabled: boolean;
+  time: string;              // when the nightly one runs, e.g. "03:30"
+  keep: number;
+  backups: { name: string; bytes: number; at: string }[];
+  failed_at: string | null;  // the last scheduled backup that didn't work, if any
+}
+
+// A changed file the project's checks lean on (item.checks_edited data.files).
+export interface CheckEdit { path: string; why: string }

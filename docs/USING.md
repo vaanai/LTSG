@@ -29,7 +29,7 @@ Things you can type:
 - **A bug:** `the deck skips the last card when I press n twice, find out why and fix it`
 - **A question:** `which teammate has the lowest undo rate this month?`
 - **Research:** `look into how other people run Grok Build headless and what output format it uses`
-- **Name a project** if it's not obvious: `in PM: make the scorer ignore holidays`. If you don't name one, it goes to the most recently active project.
+- **Name a project** if it's not obvious: `in PM: make the scorer ignore holidays`. If you don't, the planner picks one from what you said and the briefs. The plan card then says so up top ("In PM", with the planner's reason), and a small **Put it in…** row under the answers moves it to another project in one tap (the planner plans it again there). If no planner could run, the box guesses the most recently active project and the card says **guessed**, plainly.
 
 A few words act straight away instead:
 
@@ -58,6 +58,8 @@ On the phone: swipe right for the default, left for not now, tap to open.
 
 Batch approve skips anything about money, public posts, secrets or irreversible deletes. You'll be asked to confirm those one by one.
 
+A card that asks for a deliberate call, like merging work whose checks failed, has no default: `y` and a swipe do nothing on it, and it stands on its own on Home instead of in a batch.
+
 Only reversible cards act on their own if you don't answer: a plan goes ahead after 2 minutes; a teammate's question with a default after 30. Merge cards wait for you unless you set `merge_card_timeout_minutes`.
 
 ## Reviewing an item
@@ -73,7 +75,15 @@ Open any item to see the whole story:
 - **Runs:** each attempt, with "Ran as" (the model, effort and setup that actually ran) and any warnings in red.
 - **Timeline** and **Notes.**
 
+**Edits its own checks.** When a change edits the tests or config its checks run (a test file, the `scripts` in `package.json`, CI), the item and its row carry a quiet **edits its own checks** tag, the Checks section lists the files and why each counts, and the merge card says it too. A pass on such a change partly checks itself, so look at what changed in those files.
+
+**Checks waiting for the runner.** If the box can't start the checks as the runner user (sudo refused), the item shows a calm blue wait, "checks wait for the runner", not a failure. The teammate's work is kept and the checks run by themselves once the runner check passes.
+
 Buttons: **Merge**, **Ask for changes** (your note goes back to the same session), **Undo** (`u`), **Retry**, **Stop**, **Cancel item**, and raise or lower priority. `r` lets you reply or steer a running item.
+
+**Unverified work** (steps were refused, so nothing proves it works) shows **Check and merge**: the box runs the project's checks first and merges only if they pass. If they fail, a card says "The checks failed on #N, so I didn't merge it. Merge anyway?" with the failing command and its last lines. **Send it back to fix** hands the failure to the same session; **I'll look first** leaves it; **Merge anyway…** merges it as it is and always asks you once more first. The item's action bar has **Merge anyway…** too, with the same question.
+
+**Follow-ups.** Work a teammate files while doing something else points back at where it came from: the follow-up says "follow-up of #N" next to its breadcrumbs, and the original lists its **Follow-ups**.
 
 **Undo** reverts the merge commit and pushes it. It's one step because every merge is a single merge commit.
 
@@ -121,7 +131,17 @@ Also per project:
 
 This is information, not a score. The planner reads the same record when it decides who gets what. If a teammate's undo rate climbs on one kind of work, it'll get less of that work without anyone writing a rule.
 
+**Who gets which work.** Once a week (Monday morning) the planner reads the record and proposes changes to who gets which kind of work, at which model and effort, with the numbers, as one card on the deck. **Use this from now on** stores it as guidance the planner reads every plan; **Skip it** changes nothing. The Team page shows the guidance you approved and when; **Look now** has the look straight away (a card comes only if it would change something; otherwise a short line says so).
+
 **Runs** (`g r`) lists every run with its "Ran as" line. **Settings** (`g s`) shows the settings and which secrets are set, and has pause, quiet, restart and sign out.
+
+**Backups** (in Settings). The box copies its memory (`hq.db`) every night. Settings shows the last backup and its size, the copies on disk, and **Back up now**. A backup that fails is an alarm that stays on screen until you close it. Restoring is one line there: stop the box, move `hq.db` (and its `-wal`/`-shm`) aside, copy a backup in as `hq.db`, start it; the exact commands are in SETUP.
+
+**Look.** Settings → Look picks **Light**, **Dark** or **Match the device** (also in the phone's More sheet). It's kept per device.
+
+## Demo mode
+
+To show the desk to someone, or try it with no box at all: `npm --prefix desk run demo` builds it and serves it at http://localhost:7421 (add `-- --host` to open it from your phone on the same network). A pretend company runs inside the page: three projects, cards of every kind (a failed-checks merge card, a guessed project), live progress, backups, follow-ups; **Look now** on Team brings a weekly-look card. A ribbon says it's a demo; **Reset** starts it over and **Start empty** shows the first run. `npm --prefix desk run build:demo` makes a folder (`desk/dist-demo`) you can put on any static host. Nothing in it reaches a real box.
 
 ## Grok Bot
 

@@ -1,7 +1,7 @@
 // One small client for the HQ box. JSON in, JSON out, cookie auth.
 // A 401 anywhere sends the desk to /login (remembering where it was).
 import type {
-  Board, BatchAnswerResult, ControlAction, ControlResult, Decision, HqEvent, Item, ItemAction,
+  BackupsView, Board, BatchAnswerResult, ControlAction, ControlResult, Decision, HqEvent, Item, ItemAction,
   ItemDetail, ItemSummary, LaunchOpts, LoginResult, Me, Project, Run, SettingsView, SinceView, TeamView,
 } from './types';
 import { appHref, currentPath } from '../lib/href';
@@ -89,6 +89,7 @@ export const api = {
   control: (action: ControlAction) => post<ControlResult>('/api/control', { action }),
   events: (f: { after_id?: number; item_id?: number; limit?: number } = {}) => get<{ events: HqEvent[] }>(`/api/events${qs(f)}`),
   settings: () => get<SettingsView>('/api/settings'),
+  backups: () => get<BackupsView>('/api/backups'),
 };
 
 export function errorText(err: unknown): string {

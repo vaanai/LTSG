@@ -8,7 +8,8 @@ import { Empty, ErrorLine, Loading, Section } from '../components/bits';
 import { useEvents } from '../live/store';
 import { useDebounced } from '../lib/debounce';
 import { isProgress } from '../lib/events';
-import { money, pct, when } from '../lib/format';
+import { fullTime, money, pct, when } from '../lib/format';
+import { useUi } from '../lib/ui';
 
 export function Team() {
   const [team, setTeam] = useState<TeamView | null>(null);
@@ -16,7 +17,7 @@ export function Team() {
   const load = () => api.team().then(t => { setTeam(t); setError(null); }, err => setError(errorText(err)));
   useEffect(() => { load(); }, []);
   const reload = useDebounced(load, 800);
-  useEvents(ev => { if (!isProgress(ev) && (ev.type.startsWith('run.') || ev.type.startsWith('item.'))) reload(); });
+  useEvents(ev => { if (!isProgress(ev) && (ev.type.startsWith('run.') || ev.type.startsWith('item.') || ev.type.startsWith('routing.'))) reload(); });
 
   if (error && !team) return <ErrorLine error={error} retry={load} />;
   if (!team) return <Loading what="Reading the team" />;
@@ -42,6 +43,8 @@ export function Team() {
         ))}
       </div>
 
+      <Routing routing={team.routing ?? null} />
+
       <Record rows={team.record} />
 
       <Section title="Recent lessons" count={team.lessons.length}>
@@ -57,6 +60,39 @@ export function Team() {
         )}
       </Section>
     </div>
+  );
+}
+
+// Who gets which work: the guidance he approved from a weekly look (the planner
+// reads it every plan), and a way to have the look now instead of on Monday.
+function Routing({ routing }: { routing: NonNullable<TeamView['routing']> | null }) {
+  const { toast } = useUi();
+  const [asked, setAsked] = useState(false);
+  useEvents(ev => {
+    if (!asked) return;
+    if (ev.type === 'routing.quiet') { setAsked(false); toast(ev.summary || 'The look found nothing worth changing', 'info'); }
+    else if (ev.type === 'decision.opened' && /who gets which work/i.test(ev.summary)) { setAsked(false); toast('The weekly look is on the deck', 'needs', undefined, { href: '/deck' }); }
+  });
+  const look = async () => {
+    setAsked(true);
+    try { await api.control('weekly_look'); toast('The planner is looking at the record. A card comes if it would change anything.', 'info', undefined, { key: 'weekly-look' }); }
+    catch (err) { setAsked(false); toast(errorText(err), 'bad'); }
+  };
+  const lines = routing?.text.split('\n').map(l => l.trim()).filter(Boolean) ?? [];
+  const listed = lines.length > 1 && lines.every(l => /^[-•]\s+/.test(l));
+  return (
+    <Section title="Who gets which work" right={<button className="btn btn-small" onClick={look} disabled={asked} aria-busy={asked || undefined} title="The weekly look, now">Look now</button>}>
+      {!routing ? (
+        <p className="muted">No routing guidance yet: the planner goes by what each teammate is good at and the record. A look comes once a week (or press Look now); you approve what it proposes before anything changes.</p>
+      ) : (
+        <>
+          {listed
+            ? <ul className="routing-lines">{lines.map((l, i) => <li key={i}>{l.replace(/^[-•]\s+/, '')}</li>)}</ul>
+            : lines.map((l, i) => <p key={i} className="routing-line">{l}</p>)}
+          <p className="muted small">You approved this <span title={fullTime(routing.approved_at)}>{when(routing.approved_at)}</span>. The planner reads it every time it plans, until a later look replaces it.</p>
+        </>
+      )}
+    </Section>
   );
 }
 

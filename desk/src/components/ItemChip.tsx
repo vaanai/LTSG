@@ -6,9 +6,9 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKe
 import { Link, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { Handoff, HqEvent, ItemDetail, ItemSummary, Run } from '../api/types';
-import { isProgress, progressLine } from '../lib/events';
+import { heldByLine, isProgress, progressLine } from '../lib/events';
 import { ago, clock, dur, isLimitWait, isLoginWait, stateTone, when } from '../lib/format';
-import { useEvents } from '../live/store';
+import { useEvents, useLive } from '../live/store';
 import { useUi } from '../lib/ui';
 import { StatePill, WhoTag } from './bits';
 import { shorten } from './DecisionCard';
@@ -17,6 +17,9 @@ export function ItemChip({ item, now, showProject = false }: { item: ItemSummary
   const [peek, setPeek] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
+  const { flags } = useLive();
+  const f = flags[item.id];
+  const held = item.state === 'checking' && (f?.checksHeld ?? heldByLine(item.latest_line));
   const stuck = item.state === 'stuck';
   const age = item.running_for_s != null ? dur(item.running_for_s) : ago(item.created_at, now);
 
@@ -46,7 +49,8 @@ export function ItemChip({ item, now, showProject = false }: { item: ItemSummary
           <StatePill state={item.state} />
           {showProject && <span className="muted">{item.project_name}</span>}
           <WhoTag who={item.teammate_name ?? item.teammate} model={item.model} effort={item.effort} warn={item.ran_as_warning} />
-          {item.waiting_on && <Waiting on={item.waiting_on} />}
+          {held ? <ChecksHeld /> : item.waiting_on && <Waiting on={item.waiting_on} />}
+          {f?.checksEdited && <EditsChecksTag />}
           <span className="muted push">{age}</span>
         </div>
         {item.latest_line && !peek && <p className="chip-line" title={item.latest_line}>{item.latest_line}</p>}
@@ -72,6 +76,16 @@ export function Waiting({ on }: { on: string }) {
     return <span className="waiting waiting-limit" title="The tool isn't signed in on the box. Nothing failed; it picks up once it's signed in (the box checks every 15 minutes, or press Resume).">⏸ waits: <b>{on}</b></span>;
   }
   return <span className="waiting">waits on <b>{on}</b></span>;
+}
+
+// Its checks wait for the box to run them as the runner user: work done, nothing failed.
+export function ChecksHeld() {
+  return <span className="waiting waiting-limit" title="The teammate's work is done. The box can't start the checks as the runner user yet; they run by themselves once it can.">⏸ checks wait for the runner</span>;
+}
+
+// The change edits files its own checks lean on, so a pass partly checks itself.
+export function EditsChecksTag() {
+  return <span className="tag tag-quiet-warn" title="This change edits the tests or config its checks run. A pass partly checks itself, so look at what changed in them.">edits its own checks</span>;
 }
 
 function latestHandoff(runs: Run[]): { run: Run; h: Handoff } | null {

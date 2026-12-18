@@ -9,6 +9,7 @@ import { Empty, ErrorLine, Loading, Section } from '../components/bits';
 import { DecisionCard, shorten } from '../components/DecisionCard';
 import { useEvents, useLive } from '../live/store';
 import { useDebounced } from '../lib/debounce';
+import { eventHref, eventLine } from '../lib/events';
 import { clock, dur, plural, when } from '../lib/format';
 import { useNow } from '../lib/useNow';
 import { useUi } from '../lib/ui';
@@ -73,7 +74,7 @@ export function Since() {
               <ul className="alarm-list">
                 {view.alarms.map(a => (
                   <li key={a.id}>
-                    {a.item_id ? <Link to={`/items/${a.item_id}`}>{a.summary}</Link> : a.summary}
+                    {eventHref(a) ? <Link to={eventHref(a)!}>{eventLine(a)}</Link> : eventLine(a)}
                     <span className="muted small"> · {clock(a.ts)}</span>
                   </li>
                 ))}

@@ -6,7 +6,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, errorText } from '../api/client';
 import type { Board, HqEvent, ItemSummary, Project, SettingsView } from '../api/types';
-import { isProgress, progressLine } from '../lib/events';
+import { foldFlags, isProgress, progressLine, type ItemFlags } from '../lib/events';
 
 type Listener = (ev: HqEvent) => void;
 export type StreamState = 'connecting' | 'live' | 'reconnecting';
@@ -20,6 +20,7 @@ interface LiveValue {
   projectsLoaded: boolean;           // false until the first answer (so "no projects" isn't a flash)
   projectsError: string | null;
   settings: SettingsView | null;
+  flags: Record<number, ItemFlags>;  // per item: edits its own checks, checks held for the runner
   refreshBoard: () => void;
   refreshProjects: () => Promise<void>;
   setBoard: (fn: (b: Board) => Board) => void;  // optimistic tweaks
@@ -69,6 +70,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [flags, setFlags] = useState<Record<number, ItemFlags>>({});
   const listeners = useRef(new Set<Listener>());
   const timer = useRef<number | undefined>(undefined);
   const firstAsk = useRef(0);
@@ -135,6 +137,15 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     loadBoard();
     refreshProjects();
     api.settings().then(setSettings).catch(() => {});
+    // The flags the board doesn't carry, read once from recent history (oldest first);
+    // the stream keeps them current after that.
+    api.events({ limit: 1000 }).then(({ events }) => {
+      setFlags(cur => {
+        let f: Record<number, ItemFlags> = {};
+        for (const ev of [...events].sort((a, b) => a.id - b.id)) f = foldFlags(f, ev);
+        return { ...f, ...cur };
+      });
+    }).catch(() => {});
     return () => { window.clearTimeout(timer.current); window.clearTimeout(lazyTimer.current); };
   }, [loadBoard, refreshProjects]);
 
@@ -154,6 +165,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         lastId = ev.id;
       }
       setRecent(r => [ev, ...r].slice(0, 200));
+      setFlags(f => foldFlags(f, ev));
       if (isProgress(ev)) {
         if (ev.item_id) setBoardState(b => (b ? patchLine(b, ev.item_id!, progressLine(ev)) : b));
         refreshLazily();
@@ -228,9 +240,9 @@ export function LiveProvider({ children }: { children: ReactNode }) {
   }, [refreshBoard]);
 
   const value = useMemo<LiveValue>(() => ({
-    board, boardError, stream, recent, projects, projectsLoaded, projectsError, settings,
+    board, boardError, stream, recent, projects, projectsLoaded, projectsError, settings, flags,
     refreshBoard, refreshProjects, setBoard, subscribe,
-  }), [board, boardError, stream, recent, projects, projectsLoaded, projectsError, settings, refreshBoard, refreshProjects, setBoard, subscribe]);
+  }), [board, boardError, stream, recent, projects, projectsLoaded, projectsError, settings, flags, refreshBoard, refreshProjects, setBoard, subscribe]);
 
   return <LiveContext.Provider value={value}>{children}</LiveContext.Provider>;
 }

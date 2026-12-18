@@ -211,7 +211,10 @@ interface Group { key: string; label: string; decisions: Decision[] }
 function groupDecisions(ds: Decision[]): Group[] {
   const map = new Map<string, Group>();
   for (const d of ds) {
-    const key = d.group_key ?? `kind:${d.kind}`;
+    // A card with no default that asks for a deliberate call (merge failing work anyway)
+    // stands on its own, so its facts are read, not skimmed in a batch.
+    const alone = !d.default_key && d.options.some(o => o.key === 'merge_anyway');
+    const key = alone ? `own:${d.id}` : d.group_key ?? `kind:${d.kind}`;
     let g = map.get(key);
     if (!g) { g = { key, label: d.group_key ?? kindLabel(d.kind), decisions: [] }; map.set(key, g); }
     g.decisions.push(d);

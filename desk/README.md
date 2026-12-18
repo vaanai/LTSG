@@ -35,6 +35,10 @@ review after ~40 s. Every few ticks it also makes up news of the kinds the real
 engine sends (a reviewer with concerns, a follow-up, a long wait, a new card, a
 ran-as warning, a failed push, a teammate gone quiet), so the toasts have
 something to show. Item #58 rests on a Claude usage limit; #59 has a 65-file diff.
+#52 is unverified work whose checks failed before merging (the "merge anyway?" card,
+and it edits its own checks); #60's checks wait for the runner; #61 is a follow-up of
+#42; a plan card put an ask in Quiet by a guess (with "Put it in…"). Asking without
+naming a project gets the planner's pick. Settings → Backups and Team → Look now work.
 
 - `MOCK_TOKEN=secret` turns on the login screen.
 - `MOCK_EMPTY=1` is a first-run box: no projects, only Duet on (the welcome and the teammate hint).

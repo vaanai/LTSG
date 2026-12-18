@@ -4,13 +4,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api, errorText } from '../api/client';
-import type { HqEvent, ItemAction, ItemDetail, Note, Run } from '../api/types';
+import type { HqEvent, ItemAction, ItemDetail, ItemSummary, Note, Run } from '../api/types';
 import { CopyButton, Empty, ErrorLine, Kbd, Loading, RiskTag, Section, StatePill, WhoTag } from '../components/bits';
 import { DecisionCard } from '../components/DecisionCard';
 import { DiffView } from '../components/DiffView';
-import { ItemChip, Waiting } from '../components/ItemChip';
+import { ChecksHeld, EditsChecksTag, ItemChip, Waiting } from '../components/ItemChip';
 import { useEvents, useLive } from '../live/store';
-import { isProgress, progressLine } from '../lib/events';
+import { checkEditFiles, eventLine, eventMark, foldFlags, heldByLine, isProgress, progressLine, type ItemFlags } from '../lib/events';
 import { ago, between, clock, isLimitError, limitText, isLoginError, loginText, money, when } from '../lib/format';
 import { hasModifier, isTyping } from '../lib/keys';
 import { useNow } from '../lib/useNow';
@@ -85,11 +85,17 @@ export function ItemPage() {
   const progress = mergeLines(liveLines, events.filter(isProgress));
   const active = ACTIVE.includes(item.state);
   const wheels = runs.filter(r => r.wheel);
+  // Read from this item's own history (oldest first), so it's right even before the stream says anything.
+  const flags: ItemFlags = [...events].reverse().reduce((f, e) => foldFlags(f, e), {} as Record<number, ItemFlags>)[item.id] ?? {};
+  const checkEdits = (events.find(e => e.type === 'item.checks_edited') ? checkEditFiles(events.find(e => e.type === 'item.checks_edited')!) : []);
+  const held = item.state === 'checking' && (flags.checksHeld ?? heldByLine(item.latest_line));
+  const heldEvent = held ? events.find(e => e.type === 'item.waiting' && e.data?.checks_held) : undefined;
 
   return (
     <div className="item-page">
       <nav className="crumbs" aria-label="Breadcrumb">
         <Link to="/">Home</Link> / <Link to={`/projects/${project.id}`}>{project.name}</Link> / <span>#{item.id}</span>
+        {item.origin_id ? <> · <span className="muted">follow-up of</span> <Link to={`/items/${item.origin_id}`}>#{item.origin_id}</Link></> : null}
       </nav>
 
       <header className="item-head">
@@ -98,7 +104,8 @@ export function ItemPage() {
           <StatePill state={item.state} />
           <span className="muted">{item.kind}</span>
           <WhoTag who={item.teammate_name ?? item.teammate} model={item.model} effort={item.effort} warn={item.ran_as_warning} />
-          {item.waiting_on && <Waiting on={item.waiting_on} />}
+          {held ? <ChecksHeld /> : item.waiting_on && <Waiting on={item.waiting_on} />}
+          {(flags.checksEdited || checkEdits.length > 0) && <EditsChecksTag />}
           {verdict?.verdict === 'good' && <span className="tag tag-green" title="The reviewer's verdict">reviewer: looks good</span>}
           {verdict?.verdict === 'concerns' && <span className="tag tag-amber" title="The reviewer's verdict">reviewer: concerns</span>}
           {item.risks.map(r => <RiskTag key={r} risk={r} />)}
@@ -120,6 +127,12 @@ export function ItemPage() {
       {loginRun && !['done', 'cancelled', 'undone'].includes(item.state) && (
         <div className="banner banner-limit" role="status">
           <span><b>Waiting for a sign-in on the box.</b> {loginText(loginRun.error) || 'The tool isn\'t signed in.'} Nothing failed. Sign the tool in as the <code>hq</code> user (for Claude: <code>claude setup-token</code>), then press Resume or Retry; the box also checks every 15 minutes.</span>
+        </div>
+      )}
+
+      {held && (
+        <div className="banner banner-limit" role="status">
+          <span><b>Its checks wait for the runner.</b> The work is done; the box can't start the checks as the runner user yet{heldEvent ? <> ({heldReason(heldEvent.summary)})</> : null}. Nothing failed, and nothing is redone. They run by themselves once the runner check passes.</span>
         </div>
       )}
 
@@ -170,8 +183,14 @@ export function ItemPage() {
             </Section>
           )}
 
-          {(checkNotes.length > 0 || checkEvents.length > 0 || project.checks.length > 0) && (
+          {(checkNotes.length > 0 || checkEvents.length > 0 || project.checks.length > 0 || checkEdits.length > 0) && (
             <Section title="Checks">
+              {checkEdits.length > 0 && (
+                <div className="check-edits">
+                  <p><EditsChecksTag /> This change edits files its checks lean on, so a pass partly checks itself. Look at what changed in them.</p>
+                  <ul>{checkEdits.map(f => <li key={f.path}><span className="mono">{f.path}</span>{f.why && <span className="muted small"> · {f.why}</span>}</li>)}</ul>
+                </div>
+              )}
               {checkNotes.length === 0 && checkEvents.length === 0
                 ? <p className="muted">Not run yet. This project checks: {project.checks.map((c, i) => <span key={c}>{i > 0 && ' · '}<code>{c}</code></span>)}</p>
                 : (
@@ -190,6 +209,8 @@ export function ItemPage() {
           <Section title="Runs" count={runs.length}>
             {runs.length === 0 ? <Empty>No runs yet.</Empty> : runs.map(r => <RunCard key={r.id} run={r} now={now} />)}
           </Section>
+
+          <FollowUps detail={detail} now={now} />
 
           {detail.children.length > 0 && (
             <Section title="Pieces" count={detail.children.length}>
@@ -228,7 +249,7 @@ export function ItemPage() {
                 {events.slice(0, 60).map(e => (
                   <li key={e.id} className={`imp-${e.importance}`}>
                     <span className="muted small mono">{clock(e.ts)}</span>
-                    <span>{e.summary}</span>
+                    <span>{eventMark(e) && <span className="ev-mark" aria-hidden>{eventMark(e)} </span>}{eventLine(e)}</span>
                     <span className="muted small">{e.actor}</span>
                   </li>
                 ))}
@@ -240,6 +261,35 @@ export function ItemPage() {
 
       <ActionBar detail={detail} onDone={load} />
     </div>
+  );
+}
+
+// "…as hq-runner: sudo: a password is required" → the part after the colon.
+function heldReason(summary: string): string {
+  const m = summary.match(/as \S+?: (.+)$/);
+  return m ? m[1] : "the runner check hasn't passed";
+}
+
+// Follow-ups filed from this item (the box sends them as `follow_ups`; an older box
+// doesn't, so then they're found by `origin_id` among recent items, or there are none).
+function FollowUps({ detail, now }: { detail: ItemDetail; now: number }) {
+  const id = detail.item.id;
+  const given = detail.follow_ups;
+  const [found, setFound] = useState<ItemSummary[] | null>(null);
+  useEffect(() => {
+    if (given) return;
+    let live = true;
+    api.items({ limit: 500 }).then(({ items }) => {
+      if (live) setFound(items.filter(i => i.origin_id === id));
+    }, () => { if (live) setFound([]); });
+    return () => { live = false; };
+  }, [id, given, detail.item.updated_at]);
+  const list = given ?? found ?? [];
+  if (!list.length) return null;
+  return (
+    <Section title="Follow-ups" count={list.length}>
+      <div className="chips">{list.map(c => <ItemChip key={c.id} item={c} now={now} showProject={c.project_id !== detail.item.project_id} />)}</div>
+    </Section>
   );
 }
 
@@ -445,6 +495,14 @@ function PlanView({ detail }: { detail: ItemDetail }) {
   const plan = detail.item.plan!;
   return (
     <Section title="Plan">
+      {plan.project_pick && (
+        <p className="small">
+          <span className="muted">In</span> <b>{detail.project.name}</b>{' '}
+          {plan.project_pick === 'guessed'
+            ? <><span className="tag tag-amber">guessed</span> <span className="muted">you didn't name a project and no planner could pick, so it went to the most recently active one</span></>
+            : <span className="muted">the planner picked it{plan.project_why ? ` (${plan.project_why})` : ''}, since you didn't name a project</span>}
+        </p>
+      )}
       <p>{plan.summary}</p>
       {plan.answer && <p className="answer">{plan.answer}</p>}
       {(plan.estimate || plan.needs_owner) && (
@@ -616,7 +674,7 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
     setBusy(action);
     try {
       await api.itemAction(item.id, action, text);
-      toast(ACTION_DONE[action] ?? 'Done', 'good');
+      toast(action === 'merge' && s === 'unverified' ? 'Running the checks first; it merges if they pass' : ACTION_DONE[action] ?? 'Done', 'good');
       setCompose(null);
       setNote('');
       onDone();
@@ -626,7 +684,7 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
     } finally {
       setBusy(null);
     }
-  }, [confirm, item.id, onDone, refreshBoard, toast]);
+  }, [confirm, item.id, onDone, refreshBoard, toast, s]);
 
   const undo = useCallback(() => {
     if (!undoable) { toast(`Nothing merged to undo on #${item.id}.`, 'info'); return; }
@@ -669,7 +727,13 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
         </form>
       )}
       <div className="action-buttons">
-        {reviewable && <button className="btn btn-primary" disabled={!!busy} aria-busy={busy === 'merge' || undefined} onClick={() => act('merge')}>Merge</button>}
+        {reviewable && <button className="btn btn-primary" disabled={!!busy} aria-busy={busy === 'merge' || undefined} onClick={() => act('merge')} title={s === 'unverified' ? 'Runs the checks first; merges only if they pass' : undefined}>{s === 'unverified' ? 'Check and merge' : 'Merge'}</button>}
+        {reviewable && s === 'unverified' && (
+          <button className="btn btn-deliberate" disabled={!!busy} aria-busy={busy === 'merge_anyway' || undefined}
+            onClick={() => act('merge_anyway', undefined, { title: `Merge #${item.id} without its checks?`, body: 'It was never verified, and this skips the checks. It goes into the main branch as it is; Undo stays one tap away.', ok: 'Merge anyway', danger: true })}>
+            Merge anyway…
+          </button>
+        )}
         {reviewable && <button className="btn" disabled={!!busy} onClick={() => setCompose('changes')}>Ask for changes</button>}
         <button className="btn" disabled={!!busy} onClick={() => setCompose('reply')} title="r">{running ? 'Steer' : 'Reply'}</button>
         {hasWheel && <button className="btn" disabled={!!busy} onClick={takeWheel} title="w">Take the wheel</button>}
@@ -683,6 +747,6 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
 }
 
 const ACTION_DONE: Partial<Record<ItemAction, string>> = {
-  merge: 'Merging', changes: 'Sent back with your notes', undo: 'Undoing: a revert is on its way', retry: 'Retrying',
+  merge: 'Merging', merge_anyway: 'Merging without the checks', changes: 'Sent back with your notes', undo: 'Undoing: a revert is on its way', retry: 'Retrying',
   cancel: 'Cancelled', reply: 'Sent', stop: 'Stopping', raise: 'Raised', lower: 'Lowered',
 };

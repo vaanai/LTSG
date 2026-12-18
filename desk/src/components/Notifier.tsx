@@ -5,7 +5,7 @@
 import { useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import type { HqEvent } from '../api/types';
-import { eventHref, isNotable } from '../lib/events';
+import { eventHref, eventLine, isNotable } from '../lib/events';
 import { useEvents, useLive } from '../live/store';
 import { useUi, type ToastTone } from '../lib/ui';
 import { plural } from '../lib/format';
@@ -14,7 +14,8 @@ const BURST_WINDOW_MS = 4_000;
 const BURST_MAX = 3;            // toasts per window before folding the rest
 const STALE_MS = 15 * 60_000;   // replayed news older than this is "Since you left" material
 
-const GOOD = new Set(['item.merged', 'item.answered']);
+const GOOD = new Set(['item.merged', 'item.answered', 'backup.done']);
+const BAD = new Set(['item.merge_checks_failed', 'item.merge_failed', 'item.merge_conflict', 'push.failed']);
 
 export function Notifier() {
   const { toast } = useUi();
@@ -62,8 +63,8 @@ export function Notifier() {
 }
 
 function describe(ev: HqEvent): { text: string; tone: ToastTone } {
-  const text = ev.summary || ev.type;
+  const text = eventLine(ev);
   if (ev.importance === 'alarm') return { text, tone: 'alarm' };
   if (ev.importance === 'needs_owner') return { text: /needs you/i.test(text) ? text : `Needs you: ${text}`, tone: 'needs' };
-  return { text, tone: GOOD.has(ev.type) ? 'good' : 'info' };
+  return { text, tone: GOOD.has(ev.type) ? 'good' : BAD.has(ev.type) ? 'bad' : 'info' };
 }

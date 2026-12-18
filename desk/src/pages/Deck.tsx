@@ -7,7 +7,7 @@ import { api, errorText } from '../api/client';
 import type { Decision } from '../api/types';
 import { ErrorLine, Kbd, Loading, RiskTag } from '../components/bits';
 import { Logo } from '../components/Logo';
-import { DecisionCard, shorten, useAnswer } from '../components/DecisionCard';
+import { DecisionCard, mainOptions, shorten, useAnswer } from '../components/DecisionCard';
 import { useLive } from '../live/store';
 import { hasModifier, isTyping } from '../lib/keys';
 import { plural } from '../lib/format';
@@ -111,7 +111,7 @@ export function Deck() {
       if (k === 'Y') { e.preventDefault(); batch(); return; }
       if (k === 'y') { e.preventDefault(); pick(current?.default_key); return; }
       if (/^[1-9]$/.test(k) && current) {
-        const o = current.options[Number(k) - 1];
+        const o = mainOptions(current)[Number(k) - 1];
         if (o) { e.preventDefault(); pick(o.key); }
         return;
       }
