@@ -20,6 +20,7 @@ import { handleMcp } from './integrations/mcp.ts';
 import { startGrokbot } from './integrations/grokbot.ts';
 import { startAlarms, startHeartbeat } from './integrations/alarm.ts';
 import { onShutdown, shutdown, requestRestart } from './lifecycle.ts';
+import { readDeskBuild } from './deskbuild.ts';
 
 export { requestRestart };
 
@@ -190,6 +191,23 @@ export function seedProjects(hq: Hq): void {
   }
 }
 
+// What the pre-start desk build did (scripts/prestart.ts), said once on the timeline.
+export function reportDeskBuild(hq: Hq): void {
+  const r = readDeskBuild(join(hq.settings.data_dir, 'desk-build.json'));
+  if (!r || hq.store.getKv('desk_build_reported') === r.at) return;
+  hq.store.setKv('desk_build_reported', r.at);
+  if (r.ok && r.built) {
+    hq.bus.emit({ type: 'desk.rebuilt', importance: 'info', summary: `The desk was rebuilt before the box started (${r.reason})`, actor: 'box' });
+  } else if (!r.ok) {
+    const last = r.output.trim().split('\n').filter(Boolean).pop() ?? '';
+    hq.bus.emit({
+      type: 'desk.build_failed', importance: 'notable', actor: 'box',
+      summary: `The desk wasn't rebuilt: ${r.reason}.${last ? ` Last line: ${last.slice(0, 200)}` : ''} Run \`npm run build\` on the box to see the whole error.`,
+      data: { reason: r.reason, output: r.output },
+    });
+  }
+}
+
 // ---- running for real ----
 
 interface EngineInstance extends EngineApi {
@@ -234,6 +252,7 @@ async function main(): Promise<void> {
   });
   engine.start();
   bus.emit({ type: 'box.started', summary: `The box started (version ${VERSION})`, importance: 'info' });
+  reportDeskBuild(hq);
 
   process.on('SIGTERM', () => void shutdown(0, 'SIGTERM'));
   process.on('SIGINT', () => void shutdown(0, 'SIGINT'));

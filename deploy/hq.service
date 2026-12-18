@@ -16,7 +16,13 @@ EnvironmentFile=-/srv/hq/app/.env
 Environment=PATH=/home/hq/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=/home/hq
 Environment=NODE_ENV=production
+# Before each start, rebuild the desk if its sources are newer than desk/dist (after
+# the box merged a change to itself, say). The leading "-" and the script itself
+# make sure this never keeps the box from starting: on failure the old desk stays.
+ExecStartPre=-/usr/bin/env node --disable-warning=ExperimentalWarning scripts/prestart.ts
 ExecStart=/usr/bin/env node --disable-warning=ExperimentalWarning server/src/main.ts
+# Room for that rebuild (installing desk packages can take a few minutes); each step has its own limit.
+TimeoutStartSec=600
 # Always come back. The box exits with code 75 when it wants a fresh start
 # (after it merges a change to its own code, or "restart" from the desk or Grok Bot).
 Restart=always

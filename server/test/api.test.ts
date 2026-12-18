@@ -2,7 +2,7 @@
 // a real HTTP server on an ephemeral port with a fake engine.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHmac } from 'node:crypto';
@@ -15,7 +15,9 @@ import { Bus } from '../src/engine/hq.ts';
 import type { Hq } from '../src/engine/hq.ts';
 import type { EngineApi, Board, ItemDetail, TeamOps } from '../src/engine/contract.ts';
 import type { Decision, Item } from '../src/types.ts';
-import { createServer, seedProjects } from '../src/main.ts';
+import { createServer, seedProjects, reportDeskBuild } from '../src/main.ts';
+import { prepareDesk, readDeskBuild } from '../src/deskbuild.ts';
+import type { Step } from '../src/deskbuild.ts';
 import { AuthFailLimiter } from '../src/api/auth.ts';
 import { startGrokbot } from '../src/integrations/grokbot.ts';
 import { startAlarms } from '../src/integrations/alarm.ts';
@@ -676,4 +678,47 @@ test('the failed-token limiter opens again when its window ends', () => {
   assert.equal(l.blocked('a', 20), 1);
   assert.equal(l.blocked('b', 20), 0);
   assert.equal(l.blocked('a', 1001), 0);
+});
+
+test('the desk is rebuilt before start only when its sources changed, and a failed build keeps the old one', () => {
+  const desk = join(dir, 'prestart-desk');
+  const status = join(dir, 'desk-build.json'); // where the box looks (its data_dir)
+  mkdirSync(join(desk, 'src'), { recursive: true });
+  mkdirSync(join(desk, 'dist'), { recursive: true });
+  mkdirSync(join(desk, 'node_modules'), { recursive: true });
+  writeFileSync(join(desk, 'package.json'), '{}');
+  writeFileSync(join(desk, 'node_modules', '.package-lock.json'), '{}');
+  writeFileSync(join(desk, 'src', 'App.tsx'), 'old');
+  writeFileSync(join(desk, 'dist', 'index.html'), 'old desk');
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(join(desk, 'src', 'App.tsx'), past, past);
+  utimesSync(join(desk, 'src'), past, past);
+  utimesSync(join(desk, 'package.json'), past, past);
+  const ran: string[] = [];
+  const ok: Step = (cmd, args, cwd) => {
+    ran.push(`${cmd.split('/').pop()} ${args[0]}`);
+    if (args[0] === 'build') { mkdirSync(join(cwd, 'dist.next'), { recursive: true }); writeFileSync(join(cwd, 'dist.next', 'index.html'), 'new desk'); }
+    return { ok: true, output: '' };
+  };
+  assert.equal(prepareDesk(desk, status, ok).built, false, 'nothing changed: no build');
+  assert.deepEqual(ran, []);
+
+  writeFileSync(join(desk, 'src', 'App.tsx'), 'changed by a merge');
+  const broken: Step = (cmd, args) => (args[0] === '--noEmit' ? { ok: false, output: 'src/App.tsx(1,1): error TS1005' } : { ok: true, output: '' });
+  const failed = prepareDesk(desk, status, broken);
+  assert.equal(failed.ok, false);
+  assert.equal(readFileSync(join(desk, 'dist', 'index.html'), 'utf8'), 'old desk', 'the old desk stays');
+  assert.equal(readDeskBuild(status)!.ok, false);
+  reportDeskBuild(hq);
+  const ev = hq.store.listEvents({ limit: 20 }).find(e => e.type === 'desk.build_failed')!;
+  assert.match(ev.summary, /error TS1005/);
+  reportDeskBuild(hq);
+  assert.equal(hq.store.listEvents({ limit: 50 }).filter(e => e.type === 'desk.build_failed').length, 1, 'said once');
+
+  const built = prepareDesk(desk, status, ok);
+  assert.equal(built.built, true);
+  assert.match(built.reason, /desk\/src changed/);
+  assert.deepEqual(ran, ['tsc --noEmit', 'vite build']);
+  assert.equal(readFileSync(join(desk, 'dist', 'index.html'), 'utf8'), 'new desk');
+  assert.equal(prepareDesk(desk, status, ok).built, false, 'current again');
 });

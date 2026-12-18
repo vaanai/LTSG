@@ -1,6 +1,8 @@
 node_modules/
 desk/node_modules/
 desk/dist/
+desk/dist.next/
+desk/dist.old/
 data/
 .env
 *.log
