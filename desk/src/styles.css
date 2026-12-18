@@ -43,7 +43,6 @@
   --accent: #b3641a;
   --accent-strong: #97520f;
   --accent-bg: #f9ecda;
-  --accent-ring: color-mix(in srgb, var(--accent) 38%, transparent);
   --on-accent: #ffffff;
   --focus: #2f6fd6;
 
@@ -114,7 +113,6 @@ body {
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
   text-rendering: optimizeLegibility;
-  font-feature-settings: "ss01", "cv11";
   transition: background-color .25s var(--ease), color .25s var(--ease);
 }
 h1, h2, h3 { line-height: 1.25; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
@@ -297,7 +295,11 @@ input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; accent-color:
 /* Page titles: the same breathing room under every one. */
 .main > * > h1:first-child, .main > * > .row:first-child { margin-bottom: var(--s-4); }
 .main > * > h1:first-child + p.muted { margin-top: calc(-1 * var(--s-2)); margin-bottom: var(--s-4); max-width: var(--measure); }
-.boot { padding: 3rem 1rem; text-align: center; }
+.boot { min-height: 70vh; display: grid; place-content: center; justify-items: center; gap: var(--s-3); padding: 3rem 1rem; text-align: center; }
+.boot .logo { color: var(--accent); animation: breathe 3.2s ease-in-out infinite; }
+/* Waiting breathes slowly instead of spinning. */
+.empty.loading { animation: breathe 2.4s ease-in-out infinite; }
+@keyframes breathe { 50% { opacity: .45; } }
 
 .fab, .tabbar { display: none; }
 

@@ -3,6 +3,7 @@ import { BrowserRouter, HashRouter, Link, Route, Routes } from 'react-router-dom
 import { api, errorText } from './api/client';
 import { ErrorLine, Loading } from './components/bits';
 import { Layout } from './components/Layout';
+import { Logo } from './components/Logo';
 import { LiveProvider } from './live/store';
 import { UiProvider } from './lib/ui';
 import { Deck } from './pages/Deck';
@@ -50,7 +51,14 @@ function Shell() {
   const [error, setError] = useState<string | null>(null);
   const check = () => { setError(null); api.me().then(() => setOk(true), err => setError(errorText(err))); };
   useEffect(check, []);
-  if (!ok) return <div className="boot">{error ? <ErrorLine error={error} retry={check} /> : <Loading what="Opening the desk" />}</div>;
+  if (!ok) {
+    return (
+      <div className="boot">
+        <Logo size={48} title="" />
+        {error ? <ErrorLine error={error} retry={check} /> : <Loading what="Opening the desk" />}
+      </div>
+    );
+  }
   return (
     <UiProvider>
       <LiveProvider>
