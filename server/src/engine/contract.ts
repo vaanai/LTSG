@@ -69,6 +69,8 @@ export interface TeamView {
   teammates: (TeammateConfig & { active_runs: number; queued: number })[];
   record: RecordRow[];
   lessons: Note[];
+  // The routing guidance he approved from a weekly look (the planner reads it every plan).
+  routing?: { text: string; approved_at: string; decision_id: number } | null;
 }
 
 export interface SinceView {
@@ -101,7 +103,7 @@ export interface LaunchOpts {
 }
 
 export type ItemAction = 'merge' | 'merge_anyway' | 'changes' | 'undo' | 'retry' | 'cancel' | 'reply' | 'raise' | 'lower' | 'stop';
-export type ControlAction = 'pause' | 'resume' | 'quiet' | 'normal' | 'restart' | 'backup';
+export type ControlAction = 'pause' | 'resume' | 'quiet' | 'normal' | 'restart' | 'backup' | 'weekly_look';
 
 // What a teammate can do through the team tools (MCP).
 export interface TeamOps {

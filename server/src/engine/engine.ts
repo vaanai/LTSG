@@ -12,7 +12,7 @@ import { log } from './hq.ts';
 import { ROOT } from '../config.ts';
 import type { Item, Run, Decision, DecisionOption, Project, Plan, Handoff, Importance, Risk, Note, HqEvent, ItemKind } from '../types.ts';
 import type {
-  EngineApi, AskOpts, LaunchOpts, ItemAction, ControlAction, Board, ItemSummary, ItemDetail, TeamView, SinceView, TeamOps,
+  EngineApi, AskOpts, LaunchOpts, ItemAction, ControlAction, Board, ItemSummary, ItemDetail, TeamView, SinceView, TeamOps, RecordRow,
 } from './contract.ts';
 import type { RunResult } from '../adapters/types.ts';
 import { isLimitError, isLoginError, isHoldError, clockWords } from '../adapters/limits.ts';
@@ -36,6 +36,8 @@ import type { Piece } from './planner.ts';
 import { contextPack, continuationPrompt, reviewerPrompt, parseVerdict, describeVerdict } from './context.ts';
 import type { Verdict } from './context.ts';
 import { backupDb, listBackups, sizeWords } from './backup.ts';
+import { routingPrompt, parseRouting, deterministicLook, workRuns, workRows, recordLine } from './routing.ts';
+import type { RoutingLook } from './routing.ts';
 import type { BackupResult } from './backup.ts';
 import {
   EngineError, loadPrompt, line, localClock, clockTime, tail, teammate, startable, firstBuilder, otherVendor, strongerEffort, atLeast,
@@ -93,6 +95,7 @@ export class Engine implements EngineApi {
   private undoing = new Set<number>();           // items with an undo in flight
   private runnerChecking = new Set<string>();    // runner users whose self-check is under way
   private backingUp: Promise<BackupResult | null> | null = null;
+  private looking: Promise<void> | null = null;          // the weekly look, while it runs
   private unsubscribe: (() => void) | null = null;
   ops: TeamOps;
 
@@ -178,6 +181,7 @@ export class Engine implements EngineApi {
       ['runner', () => this.recheckRunners()],
       ['heartbeat', () => this.heartbeat()],
       ['backup', () => this.nightlyBackup()],
+      ['weekly', () => this.weeklyLook()],
       ['waiting', () => this.waitingLong()],
       ['rescue', () => this.rescue()],
       ['planning', () => this.planWaiting()],
@@ -1725,6 +1729,8 @@ export class Engine implements EngineApi {
         return this.continueWith(item, 'answer', `${d.question}\n\nHis answer: ${opt?.label ?? key}${note ? `\n\n${note}` : ''}`, t.id);
       }
       case 'other': {
+        const routing = this.kv<{ type: string; look: RoutingLook; week: string }>(`card:${d.id}`);
+        if (routing?.type === 'routing') return this.answerRouting(d, key, note, routing.look, routing.week);
         const data = this.kv<{ type: string; project_id: string; before: string; after: string }>(`card:${d.id}`);
         if (data?.type === 'revert_push' && key === 'revert') {
           const p = this.hq.store.getProject(data.project_id);
@@ -1885,12 +1891,143 @@ export class Engine implements EngineApi {
       case 'normal': store.setKv('quiet', '0'); say('box.normal', 'Back to normal updates', 'info'); break;
       case 'restart': say('box.restarting', 'Restarting the box', 'notable'); requestRestart(`restart asked for by ${via}`); break;
       case 'backup': void this.backupNow(via); break;
+      case 'weekly_look': void this.lookAtRouting(via, `asked:${new Date().toISOString()}`); break;
       default: throw new EngineError(400, `unknown control ${String(action)}`);
     }
     return { paused: store.getKv('paused') === '1', quiet: store.getKv('quiet') === '1' };
   }
 
-  // ================= routing guidance =================
+  // ================= routing guidance: the weekly look =================
+
+  // Due once a week: the most recent set weekday at or after the set time. A box that was
+  // down then looks as soon as it's back; the week's key keeps it to one look.
+  private weeklyLook(): void {
+    const cfg = this.hq.settings.weekly_look;
+    if (!cfg?.enabled || this.looking) return;
+    const day = String(cfg.day || 'monday').toLowerCase();
+    const at = clockTime(cfg.time) ?? '09:00';
+    const tz = this.hq.settings.timezone;
+    let week: string | null = null;
+    for (let n = 0; n < 7 && !week; n++) {
+      const c = localClock(tz, new Date(Date.now() - n * 86_400_000));
+      if (c.weekday === day && (n > 0 || c.hm >= at)) week = c.day;
+    }
+    if (!week || this.hq.store.getKv('weekly:last') === week) return;
+    void this.lookAtRouting('box', week);
+  }
+
+  // Reads the record and opens one card with what it would change, or says quietly that
+  // there's nothing to judge yet. `week` names the look; one he asks for gets its own.
+  lookAtRouting(via: string, week: string): Promise<void> {
+    if (this.looking) return this.looking;
+    const { store, settings } = this.hq;
+    store.setKv('weekly:last', week.startsWith('asked:') ? store.getKv('weekly:last') ?? '' : week);
+    const DAYS = 7;
+    this.looking = (async () => {
+      let record = this.views.record(DAYS);
+      let days = DAYS;
+      // A quiet week: read a month so the numbers mean something.
+      if (workRuns(record) < 5) { record = this.views.record(30); days = 30; }
+      const team = settings.teammates.filter(t => t.enabled);
+      const runs = workRuns(record);
+      if (runs < 3) {
+        this.hq.bus.emit({ type: 'routing.quiet', importance: 'info', actor: via, summary: `Weekly look at who does what: only ${runs} run${runs === 1 ? '' : 's'} in the last ${days} days, too few to judge, so no card this week`, data: { runs, days } });
+        return;
+      }
+      let look: RoutingLook | null = null;
+      let by = 'the planner';
+      let why = '';
+      let runId: number | null = null;
+      let itemId: number | null = null;
+      const t = teammate(settings, settings.planner.teammate);
+      const unavailable = !t ? `${settings.planner.teammate} isn't on the team` : !this.plannerRuns(t) ? `${t.name} can't plan here`
+        : heldUntil(this.hq, t.id) ? `${t.name} is at its usage limit` : loginHold(this.hq, t.id) ? `${t.name} isn't signed in on the box`
+          : this.runnerWaits(t) ? `${t.name} can't start as the runner yet` : '';
+      const project = this.lookProject();
+      if (t && !unavailable && project) {
+        // A record of its own on the board, so the run (and its log) can be opened like any other.
+        const item = store.createItem({
+          project_id: project.id, title: `Weekly look at who does what (${week.startsWith('asked:') ? 'asked for' : `week of ${week}`})`,
+          body: 'Read the team record and propose what to change about who gets which kind of work.', kind: 'ops', source: 'system', state: 'done',
+        });
+        itemId = item.id;
+        try {
+          const { done } = this.runner.start({
+            item, project, teammate: t, role: 'planner', model: settings.planner.model, effort: settings.planner.effort,
+            prompt: routingPrompt({ record, team, guidance: this.routingGuidance(), days }),
+            system: loadPrompt('company', this.opts.promptsDir),
+            cwd: runAsFor(settings, t) ? null : settings.data_dir, teamTools: false,
+          });
+          const { run, result } = await done;
+          runId = run.id;
+          look = parseRouting(result.result_text);
+          if (!look) why = isHoldError(result.error) ? `the planner stopped (${line(result.error, 120)})` : `the planner's answer couldn't be read (${result.status})`;
+        } catch (err) {
+          why = `the planner couldn't start (${err instanceof Error ? err.message : String(err)})`;
+        }
+      } else why = unavailable || 'there is no project to file it under';
+      if (!look) { look = deterministicLook(record, team); by = 'a plain reading of the numbers'; }
+      if (itemId) store.updateItem(itemId, { result: look.summary || 'Nothing to change.' });
+      this.openRoutingCard(look, record, days, week, by, why, itemId, runId, via);
+    })().catch(err => this.boxProblem(null, 'the weekly look at who does what', err)).finally(() => { this.looking = null; });
+    return this.looking;
+  }
+
+  private lookProject(): Project | null {
+    const { store } = this.hq;
+    return store.getProject('hq') ?? store.listProjects().find(p => this.isTheBox(p)) ?? store.listProjects()[0] ?? null;
+  }
+
+  private openRoutingCard(look: RoutingLook, record: RecordRow[], days: number, week: string, by: string, why: string, itemId: number | null, runId: number | null, via: string): void {
+    const { store, settings } = this.hq;
+    const name = (id: string): string => teammate(settings, id)?.name ?? id;
+    // One card: an older look still waiting is replaced by this one.
+    for (const d of store.listDecisions({ status: 'open', limit: 1000 })) {
+      if (d.kind === 'other' && this.kv<{ type?: string }>(`card:${d.id}`)?.type === 'routing') {
+        store.updateDecision(d.id, { status: 'withdrawn', answered_at: new Date().toISOString() });
+        this.hq.bus.emit({ type: 'decision.withdrawn', importance: 'info', summary: `No longer needed: ${d.question} (a newer weekly look replaced it)`, data: { decision_id: d.id } });
+      }
+    }
+    if (!look.changes.length && !look.guidance) {
+      this.hq.bus.emit({ type: 'routing.quiet', importance: 'info', actor: via, item_id: itemId, run_id: runId, summary: `Weekly look at who does what: ${look.summary || 'nothing to change'}`, data: { by, days } });
+      return;
+    }
+    const facts = [
+      look.summary,
+      by !== 'the planner' ? `From ${by}${why ? `, because ${why}` : ''}.` : '',
+      ...look.changes.map(c => `- ${c.kind} work to ${name(c.teammate)}${c.model ? ` on ${c.model}` : ''}${c.effort ? ` at ${c.effort}` : ''}: ${c.why}`),
+      `The record, last ${days} days:`,
+      ...workRows(record).slice(0, 8).map(r => `- ${recordLine(r, name(r.teammate))}`),
+    ].filter(Boolean).join('\n');
+    this.openCard({
+      item: itemId ? store.getItem(itemId) : null, project_id: itemId ? undefined : this.lookProject()?.id ?? null, kind: 'other',
+      question: `Change who gets which work? ${look.changes.length} suggestion${look.changes.length === 1 ? '' : 's'} from this week's look`,
+      facts,
+      options: [
+        { key: 'approve', label: 'Use this from now on', effect: 'the planner reads it every time it plans, until a later look replaces it' },
+        { key: 'skip', label: 'Skip it', effect: 'nothing changes' },
+      ],
+      default_key: null, risk: 'reversible', group_key: 'routing', asked_by: settings.planner.teammate,
+      data: { type: 'routing', look, week },
+    });
+  }
+
+  private answerRouting(d: Decision, key: string, note: string | null, look: RoutingLook, week: string): void {
+    const { store } = this.hq;
+    if (key !== 'approve') {
+      this.hq.bus.emit({ type: 'routing.skipped', importance: 'info', actor: 'owner', item_id: d.item_id, summary: "Skipped this week's routing suggestions; nothing changed", data: { decision_id: d.id } });
+      return;
+    }
+    const name = (id: string): string => teammate(this.hq.settings, id)?.name ?? id;
+    const text = [
+      look.guidance || look.changes.map(c => `- ${c.kind} work: prefer ${name(c.teammate)}${c.model ? ` on ${c.model}` : ''}${c.effort ? ` at ${c.effort}` : ''}. ${c.why}`).join('\n'),
+      note ? `His note: ${note}` : '',
+    ].filter(Boolean).join('\n');
+    const at = new Date().toISOString();
+    this.setKv('routing:guidance', { text, approved_at: at, decision_id: d.id, week, changes: look.changes });
+    this.note(null, null, 'context', `Routing guidance he approved (${at.slice(0, 10)}), which the planner reads every plan:\n${text}`, 'owner');
+    this.hq.bus.emit({ type: 'routing.approved', importance: 'info', actor: 'owner', item_id: d.item_id, summary: `The planner now follows this week's routing guidance (${look.changes.length} change${look.changes.length === 1 ? '' : 's'})`, data: { decision_id: d.id, guidance: text } });
+  }
 
   // What he approved from a weekly look at who does what; the planner reads it every plan.
   private routingGuidance(): string | null {
@@ -2023,6 +2160,7 @@ export class Engine implements EngineApi {
       teammates: settings.teammates.map(t => ({ ...t, active_runs: active.filter(r => r.teammate === t.id).length, queued: queued.filter(i => i.teammate === t.id).length })),
       record: this.views.record(),
       lessons: store.listNotes({ kind: 'lesson', limit: 30 }),
+      routing: this.kv<{ text: string; approved_at: string; decision_id: number }>('routing:guidance'),
     };
   }
 

@@ -94,6 +94,8 @@ The record is information, never a score that gates anything. **Team** shows it 
 
 The planner reads a short digest of the last 14 days every time it plans ("Claude on opus, change: 12 runs, 9 merged, 1 undone…"), along with the project's lessons. That's how routing learns without anyone writing a rule.
 
+**The weekly look.** Once a week (Monday 09:00 by default) the planner reads the record and opens one card: what it would change about who gets which kind of work, at which model and effort, and why, with the numbers (a plain reading of the numbers stands in when no planner can run, and says so). **Use this from now on** stores it as routing guidance the planner reads every plan; **Skip it** changes nothing. A quiet week makes no card. Nothing about routing changes without his answer.
+
 **Projects from settings.** A project listed in `hq.settings.json` is created on the first start that sees it. The box remembers what settings last said for each field, so on later starts a field follows settings only while nobody changed it on the desk; the desk's edit always wins. Removing a project from settings never deletes it.
 
 **The box's own pushes.** Each time the box pushes (a merge, an undo, a revert) it remembers the commit it pushed. A GitHub push whose head is one of those is the box's own and never opens an "outside push" card, with or without `github.bot_login`.
@@ -118,6 +120,7 @@ server/src/
     runner.ts          starts runs, per-run team-tool tokens, progress events, saves results
     checks.ts          runs a project's checks in a worktree, keeps the failing output; spots a change that edits what the checks run
     backup.ts          the daily copy of hq.db, checked, and keeping the newest few
+    routing.ts         the weekly look at who does what: its prompt, reading its answer, the plain reading when no planner runs
     git.ts             worktrees, merge, revert, push; one queue per repo
     holds.ts           what makes work wait without failing: usage limits, a missing sign-in, a missing repo
     pushes.ts          remembers the commits the box pushed, so they never look like outside pushes

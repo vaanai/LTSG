@@ -75,6 +75,9 @@ export interface Settings {
   // The box copies hq.db once a day at `time` (the owner's time zone) into `dir`
   // ("" = <data_dir>/backups), keeping the newest `keep`.
   backup: { enabled: boolean; time: string; keep: number; dir: string };
+  // Once a week (day and time in his time zone) the planner reads the record and opens one
+  // card proposing who should get which kind of work. Nothing changes without his answer.
+  weekly_look: { enabled: boolean; day: string; time: string };
   teammates: TeammateConfig[];
   // Projects added on first start. After that the desk owns them (see seedProjects in main.ts).
   projects?: (Partial<Project> & { id: string; name: string })[];
@@ -137,6 +140,7 @@ export const DEFAULT_SETTINGS: Settings = {
   github: { enabled: false, bot_login: '', label: 'hq', repos: {} },
   runner: { user: '', sudo: '/usr/bin/sudo', group: 'hq-work', pkill: '/usr/bin/pkill', check_shell: '/bin/bash' },
   backup: { enabled: true, time: '03:30', keep: 14, dir: '' },
+  weekly_look: { enabled: true, day: 'monday', time: '09:00' },
   teammates: [],
 };
 

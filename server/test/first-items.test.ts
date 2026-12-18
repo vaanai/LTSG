@@ -424,3 +424,97 @@ test('with the runner set, the engine runs the checks as the runner; if sudo ref
     assert.equal(b.hq.store.listRuns({ item_id: item.id }).filter(r => r.role === 'builder').length, 1, 'the work itself was not redone');
   } finally { b.close(); }
 });
+
+// ---- 6. the weekly look at who does what ----
+
+const other: TeammateConfig = {
+  id: 'other', name: 'Other teammate', adapter: 'mock', enabled: true, vendor: 'other', good_at: 'practice too',
+  models: ['fast'], default_model: 'fast', default_effort: 'xhigh', max_parallel: 2,
+};
+
+// A record: `n` change runs by a teammate, `merged` of them merged.
+function seedRecord(h: Hq, who: string, model: string, n: number, merged: number): void {
+  for (let i = 0; i < n; i++) {
+    const it = h.store.createItem({ project_id: 'hq', title: `${who} work ${i}`, body: 'x', kind: 'change', state: 'done', merge_sha: i < merged ? `sha${who}${i}` : null, source: 'owner' });
+    const started = new Date(Date.now() - 3600_000).toISOString();
+    const r = h.store.createRun({ item_id: it.id, project_id: 'hq', teammate: who, role: 'builder', adapter: 'mock', model_requested: model, effort_requested: 'high', status: i < merged ? 'succeeded' : 'failed', started_at: started, last_output_at: started });
+    h.store.updateRun(r.id, { started_at: started, ended_at: new Date(Date.parse(started) + 12 * 60_000).toISOString() });
+  }
+}
+
+const routingCard = (h: Hq): Decision | undefined => h.store.listDecisions({ status: 'open' }).find(d => d.group_key === 'routing');
+
+test('weekly look with no planner: a plain reading of the numbers, one card, and nothing changes until he approves', async () => {
+  const b = otherBox({ teammates: [mock, other], weekly_look: { enabled: false, day: 'monday', time: '09:00' } });
+  try {
+    b.hq.store.upsertProject({ id: 'hq', name: 'LTSG', brief: 'The box itself.' });
+    seedRecord(b.hq, 'mock', 'mock', 6, 1);
+    seedRecord(b.hq, 'other', 'fast', 4, 4);
+    b.engine.control('weekly_look', 'desk');
+    const card = await waitFor('routing card', () => routingCard(b.hq));
+    assert.equal(card.kind, 'other');
+    assert.match(card.question, /^Change who gets which work\? 1 suggestion from this week's look$/);
+    assert.match(card.facts, /plain reading of the numbers/);
+    assert.match(card.facts, /From a plain reading of the numbers, because Practice teammate can't plan here\./, 'it says why the planner did not do it');
+    assert.match(card.facts, /- change work to Other teammate on fast at xhigh: Other teammate on fast landed 4 of 4 change runs; Practice teammate on mock, which gets most of it, landed 1 of 6\./);
+    assert.match(card.facts, /The record, last 7 days:\n- Practice teammate on mock, change: 1 of 6 landed \(1 merged, 0 undone\), 5 failed, ~12 min/);
+    assert.deepEqual(card.options.map(o => o.key), ['approve', 'skip']);
+    assert.equal(card.default_key, null, 'nothing changes without his answer');
+    assert.equal(card.timeout_at, null);
+    assert.equal(b.engine.team().routing ?? null, null, 'no guidance yet');
+
+    // Asking again replaces the card: one card, never a pile.
+    await new Promise(r => setTimeout(r, 20)); // the first look has finished
+    b.engine.control('weekly_look', 'desk');
+    await waitFor('replaced', () => { const c = routingCard(b.hq); return c && c.id !== card.id ? c : null; });
+    assert.equal(b.hq.store.listDecisions({ status: 'open' }).filter(d => d.group_key === 'routing').length, 1);
+    const fresh = routingCard(b.hq)!;
+
+    b.engine.answer(fresh.id, 'approve', 'but keep hard bugs with the practice teammate', 'desk');
+    const g = b.engine.team().routing!;
+    assert.match(g.text, /change work: prefer Other teammate on fast at xhigh/);
+    assert.match(g.text, /His note: but keep hard bugs with the practice teammate/);
+    assert.ok(b.hq.store.listNotes({ kind: 'context' }).some(n => n.author === 'owner' && /Routing guidance he approved/.test(n.body)));
+    assert.ok(b.hq.store.listEvents({ limit: 200 }).some(e => e.type === 'routing.approved'));
+    // The planner reads it every plan.
+    const guidance = (b.engine as unknown as { routingGuidance(): string | null }).routingGuidance();
+    assert.match(guidance!, /prefer Other teammate/);
+    const { plannerPrompt } = await import('../src/engine/planner.ts');
+    const p = plannerPrompt({ item: b.hq.store.listItems({ limit: 1 })[0], project: b.hq.store.getProject('hq')!, projects: [], team: [mock], outcomes: [], lessons: [], ownerNotes: [], routing: guidance });
+    assert.match(p, /## Routing guidance he approved\n- change work: prefer Other teammate/);
+  } finally { b.close(); }
+});
+
+test('weekly look with the practice planner: its proposal on the card, and skip changes nothing', async () => {
+  const b = otherBox({ teammates: [mock, other], weekly_look: { enabled: false, day: 'monday', time: '09:00' } }, { practicePlanner: true });
+  try {
+    b.hq.store.upsertProject({ id: 'hq', name: 'LTSG', brief: 'The box itself.' });
+    seedRecord(b.hq, 'mock', 'mock', 5, 5);
+    b.engine.control('weekly_look', 'desk');
+    const card = await waitFor('routing card', () => routingCard(b.hq));
+    assert.match(card.facts, /^Practice look: the practice teammate did all the work this week\./);
+    assert.match(card.facts, /- change work to Practice teammate on mock at high: practice: it merged everything it was given/);
+    assert.doesNotMatch(card.facts, /plain reading/);
+    assert.equal(card.asked_by, 'mock');
+    const look = b.hq.store.getItem(card.item_id!)!;
+    assert.match(look.title, /^Weekly look at who does what/);
+    assert.ok(b.hq.store.listRuns({ item_id: look.id }).some(r => r.role === 'planner' && r.status === 'succeeded'), 'the planner ran, and its run can be opened');
+    b.engine.answer(card.id, 'skip', null, 'desk');
+    assert.equal(b.engine.team().routing ?? null, null);
+    assert.ok(b.hq.store.listEvents({ limit: 200 }).some(e => e.type === 'routing.skipped'));
+  } finally { b.close(); }
+});
+
+test('the weekly look comes by itself once a week, and a quiet week makes no card', async () => {
+  const { localClock } = await import('../src/engine/util.ts');
+  const today = localClock(DEFAULT_SETTINGS.timezone);
+  const b = otherBox({ weekly_look: { enabled: true, day: today.weekday, time: '00:00' } });
+  try {
+    const ev = await waitFor('quiet look', () => b.hq.store.listEvents({ limit: 100 }).find(e => e.type === 'routing.quiet'));
+    assert.match(ev.summary, /too few to judge, so no card this week/);
+    assert.equal(b.hq.store.getKv('weekly:last'), today.day);
+    await new Promise(r => setTimeout(r, 1200));
+    assert.equal(b.hq.store.listEvents({ limit: 100 }).filter(e => e.type === 'routing.quiet').length, 1, 'once a week');
+    assert.equal(routingCard(b.hq), undefined);
+  } finally { b.close(); }
+});

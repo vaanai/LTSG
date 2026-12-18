@@ -77,6 +77,7 @@ export function botRouter(hq: Hq, engine: EngineApi): Router {
       normal: 'Quiet mode off.',
       restart: 'Restarting the box. Back in a few seconds.',
       backup: 'Backing up the box now. You will hear if it fails.',
+      weekly_look: 'Looking at who does what now. A card comes if there is something to change.',
     };
     const text = words[action];
     return { ...out, text };

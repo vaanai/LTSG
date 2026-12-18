@@ -33,12 +33,12 @@ All shapes are defined in `server/src/types.ts` and `server/src/engine/contract.
 | GET | /projects | | `{projects}` |
 | POST | /projects | `Project` fields | `{project}` |
 | PATCH | /projects/:id | partial | `{project}` |
-| GET | /team | | `TeamView` |
+| GET | /team | | `TeamView`. `routing` is the routing guidance he approved from a weekly look (`{text, approved_at, decision_id}`), or null |
 | GET | /runs | `?limit&teammate` | `{runs}` |
 | GET | /runs/:id | | `{run}` |
 | GET | /runs/:id/log | `?tail=400` | `text/plain` raw output |
 | GET | /since | `?ts=ISO` (default: owner's last visit) | `SinceView` |
-| POST | /control | `{action: ControlAction}` | `{paused, quiet}`. Actions: `pause`, `resume`, `quiet`, `normal`, `restart`, `backup` (a copy of `hq.db` now; the result arrives as a `backup.done` or `backup.failed` event) |
+| POST | /control | `{action: ControlAction}` | `{paused, quiet}`. Actions: `pause`, `resume`, `quiet`, `normal`, `restart`, `backup` (a copy of `hq.db` now; the result arrives as a `backup.done` or `backup.failed` event), `weekly_look` (the weekly look at who does what, now: a card if there's something to change, else a `routing.quiet` event) |
 | GET | /backups | | `{dir, enabled, time, keep, backups: [{name, bytes, at}], failed_at}` the `hq.db` backups on disk, newest first |
 | GET | /events | `?after_id&item_id&limit` | `{events}` |
 | GET | /stream | | Server-sent events. Each message: `event: hq`, `data: HqEvent`. A `: ping` comment every 25 s |
@@ -101,8 +101,15 @@ Every event has `type`, `importance` (`info`, `notable`, `needs_owner`, `alarm`)
 | `desk.build_failed` | notable | The rebuild before start failed; the old desk is still served (`data.output` has the tail) |
 | `box.started`, `box.restarting`, `box.paused`, `box.resumed`, `box.quiet`, `box.normal` | info | The box itself |
 | `box.problem` | alarm | The box hit a problem it couldn't handle |
+| `routing.quiet` | info | The weekly look found too little work to judge, or nothing worth changing; no card |
+| `routing.approved` | info | He approved a weekly look's proposal; the planner reads it every plan from now on (`data.guidance`) |
+| `routing.skipped` | info | He skipped it; nothing changed |
 | `backup.done` | info | `hq.db` was copied (`data`: `path`, `bytes`, `items`, `removed`, `scheduled`) |
 | `backup.failed` | alarm | A backup didn't work (`data.error`). A scheduled one alarms once a day and tries again an hour later |
+
+## The weekly look (a card)
+
+Once a week (`weekly_look` in settings, default Monday 09:00 in his time zone; a box that was down then looks as soon as it's back) the planner reads the team record (the last 7 days, or 30 when the week was quiet) and proposes what it would change about who gets which kind of work, at which model and effort, with the numbers. If no planner can run, a plain reading of the numbers stands in, and the card says so and why. It comes as **one** card (kind `other`, `group_key: "routing"`, `asked_by` the planner), with `item_id` pointing at a `Weekly look at who does what` item whose planner run can be opened like any other. A newer look replaces an older card still open. Options: `approve` (**Use this from now on**: stored as routing guidance the planner reads every plan, his note on the answer added to it, and kept as a note on the record) and `skip` (nothing changes). No default and no timer.
 
 ## Grok Bot routes (`/api/bot/...`)
 

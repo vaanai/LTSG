@@ -1,5 +1,5 @@
 {
-  "$comment": "Copy to hq.settings.json in the box's folder (or point HQ_SETTINGS at it) and edit, then restart the box. Numbers and choices only: secrets go in .env (see .env.example). Every value here is a starting point. Teammates also take optional permission_args, args, pass_env, agent_url and run_as (explained in server/src/config.ts). runner.user (e.g. \"hq-runner\") starts Claude Code and Grok CLI (and runs the project checks, through runner.check_shell) as that user through sudo, walled off from .env and hq.db; empty means off (docs/SETUP.md, \"Teammates and the box's secrets\"). backup copies hq.db once a day at time (your time zone) into dir (\"\" = data/backups), keeping the newest keep (docs/SETUP.md, \"Backups\"). Projects here are added on first start; after that, edits made on the desk win, and a setting changed here only reaches a field nobody changed on the desk.",
+  "$comment": "Copy to hq.settings.json in the box's folder (or point HQ_SETTINGS at it) and edit, then restart the box. Numbers and choices only: secrets go in .env (see .env.example). Every value here is a starting point. Teammates also take optional permission_args, args, pass_env, agent_url and run_as (explained in server/src/config.ts). runner.user (e.g. \"hq-runner\") starts Claude Code and Grok CLI (and runs the project checks, through runner.check_shell) as that user through sudo, walled off from .env and hq.db; empty means off (docs/SETUP.md, \"Teammates and the box's secrets\"). backup copies hq.db once a day at time (your time zone) into dir (\"\" = data/backups), keeping the newest keep (docs/SETUP.md, \"Backups\"). weekly_look: once a week (day and time, your time zone) the planner reads the record and opens one card on who should get which work; nothing changes without your answer. Projects here are added on first start; after that, edits made on the desk win, and a setting changed here only reaches a field nobody changed on the desk.",
   "owner_name": "Vaan",
   "timezone": "America/Los_Angeles",
   "port": 7420,
@@ -21,6 +21,7 @@
   "github": { "enabled": false, "bot_login": "", "label": "hq", "repos": {} },
   "runner": { "user": "", "sudo": "/usr/bin/sudo", "group": "hq-work", "pkill": "/usr/bin/pkill", "check_shell": "/bin/bash" },
   "backup": { "enabled": true, "time": "03:30", "keep": 14, "dir": "" },
+  "weekly_look": { "enabled": true, "day": "monday", "time": "09:00" },
   "teammates": [
     {
       "id": "claude", "name": "Claude Code", "adapter": "claude", "enabled": true, "vendor": "anthropic",
