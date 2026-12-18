@@ -12,7 +12,7 @@ import type { Hq } from './engine/hq.ts';
 import type { EngineApi } from './engine/contract.ts';
 import type { Project } from './types.ts';
 import { pathOf, sendJson, sendError, sendText } from './api/router.ts';
-import { requireOwner, requireBot, isLoopbackHost } from './api/auth.ts';
+import { requireOwner, requireBot, isLoopbackHost, AuthFailLimiter, callerAddress } from './api/auth.ts';
 import { loginRouter, ownerRouter } from './api/routes.ts';
 import { botRouter } from './api/bot.ts';
 import { githubRouter } from './integrations/github.ts';
@@ -32,6 +32,7 @@ const STARTED = Date.now();
 export interface ServerOptions {
   deskDir?: string;                                 // built desk (default desk/dist)
   runTokenLookup?: (token: string) => string | null; // per-run team-tool tokens from the engine
+  authFails?: AuthFailLimiter;                       // bad tokens on /mcp, /api/bot, /hooks (default 20 per 10 min)
 }
 
 export function createServer(hq: Hq, engine: EngineApi, opts: ServerOptions = {}): Server {
@@ -40,6 +41,7 @@ export function createServer(hq: Hq, engine: EngineApi, opts: ServerOptions = {}
   const owner = ownerRouter(hq, engine);
   const bot = botRouter(hq, engine);
   const github = githubRouter(hq, engine);
+  const authFails = opts.authFails ?? new AuthFailLimiter();
 
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -50,6 +52,17 @@ export function createServer(hq: Hq, engine: EngineApi, opts: ServerOptions = {}
     if (path === '/health') {
       sendJson(res, 200, { ok: true, version: VERSION, uptime_s: Math.round((Date.now() - STARTED) / 1000), paused: hq.store.getKv('paused') === '1' });
       return;
+    }
+    // The doors that may face the internet: an address that keeps sending bad tokens waits.
+    if (path === '/mcp' || path.startsWith('/hooks/') || path === '/api/bot' || path.startsWith('/api/bot/')) {
+      const who = callerAddress(req);
+      const wait = who ? authFails.blocked(who) : 0;
+      if (wait) {
+        res.setHeader('Retry-After', String(wait));
+        sendJson(res, 429, { error: 'too many bad tokens from this address; wait and try again' });
+        return;
+      }
+      if (who) res.once('finish', () => { if (res.statusCode === 401) authFails.fail(who); });
     }
     if (path === '/mcp') { await handleMcp(hq, engine, req, res, VERSION, opts.runTokenLookup); return; }
     if (path.startsWith('/hooks/')) {

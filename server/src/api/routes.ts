@@ -9,7 +9,7 @@ import type { Item, Project } from '../types.ts';
 import {
   Router, HttpError, asObject, str, optStr, optInt, optBool, oneOf, queryInt, idParam, sendText,
 } from './router.ts';
-import { checkOwnerToken, setSessionCookie, clearSessionCookie, RateLimiter } from './auth.ts';
+import { checkOwnerToken, setSessionCookie, clearSessionCookie, RateLimiter, callerAddress } from './auth.ts';
 import { streamHandler } from './sse.ts';
 
 export const ITEM_ACTIONS: readonly ItemAction[] = ['merge', 'changes', 'undo', 'retry', 'cancel', 'reply', 'raise', 'lower', 'stop'];
@@ -24,7 +24,7 @@ export function loginRouter(hq: Hq): Router {
   const limiter = new RateLimiter(10, 60_000);
   const r = new Router();
   r.post('/api/login', ctx => {
-    const wait = limiter.take(ctx.ip);
+    const wait = limiter.take(callerAddress(ctx.req) ?? ctx.ip);
     if (wait) {
       ctx.res.setHeader('Retry-After', String(wait));
       throw new HttpError(429, 'too many tries, wait a minute');

@@ -179,3 +179,46 @@ export class RateLimiter {
     return h.count > this.limit ? Math.ceil((h.reset - now) / 1000) : 0;
   }
 }
+
+// ---- failed tokens on the doors that may face the internet ----
+
+// /mcp, /api/bot/* and /hooks/github can be exposed through Tailscale Funnel or
+// a tunnel. Each bad token (a 401) from an address counts; after `limit` of
+// them in one window that address gets 429 until the window ends. Callers with
+// a good token never count, so real use is never slowed. The tokens are long
+// and random, so this is about noise and wasted work more than guessing.
+export class AuthFailLimiter {
+  private fails = new Map<string, { count: number; reset: number }>();
+  readonly limit: number;
+  readonly windowMs: number;
+  constructor(limit = 20, windowMs = 10 * 60_000) {
+    this.limit = limit;
+    this.windowMs = windowMs;
+  }
+  // Seconds this address must wait, or 0 when it may try.
+  blocked(key: string, now = Date.now()): number {
+    const f = this.fails.get(key);
+    if (!f) return 0;
+    if (f.reset <= now) { this.fails.delete(key); return 0; }
+    return f.count >= this.limit ? Math.max(1, Math.ceil((f.reset - now) / 1000)) : 0;
+  }
+  fail(key: string, now = Date.now()): void {
+    if (this.fails.size > 10_000) for (const [k, v] of this.fails) if (v.reset <= now) this.fails.delete(k);
+    const f = this.fails.get(key);
+    if (!f || f.reset <= now) this.fails.set(key, { count: 1, reset: now + this.windowMs });
+    else f.count++;
+  }
+}
+
+// The address to count failures against, or null for a call made directly on
+// this machine (the box's own teammates; never exposed, so never held back).
+// Behind a proxy on this machine (Tailscale serve/funnel, cloudflared) every
+// request comes from loopback, so the last X-Forwarded-For entry (the one that
+// proxy added) stands for the caller.
+export function callerAddress(req: IncomingMessage): string | null {
+  const ip = clientIp(req);
+  if (!isLoopback(ip)) return ip;
+  const fwd = String(req.headers['x-forwarded-for'] ?? '').split(',').map(x => x.trim()).filter(Boolean);
+  if (fwd.length) return `fwd:${fwd[fwd.length - 1]}`;
+  return req.headers['forwarded'] || req.headers['x-real-ip'] ? 'fwd:unknown' : null;
+}

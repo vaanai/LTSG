@@ -16,6 +16,7 @@ import type { Hq } from '../src/engine/hq.ts';
 import type { EngineApi, Board, ItemDetail, TeamOps } from '../src/engine/contract.ts';
 import type { Decision, Item } from '../src/types.ts';
 import { createServer, seedProjects } from '../src/main.ts';
+import { AuthFailLimiter } from '../src/api/auth.ts';
 import { startGrokbot } from '../src/integrations/grokbot.ts';
 import { startAlarms } from '../src/integrations/alarm.ts';
 import { sseOptions } from '../src/api/sse.ts';
@@ -636,4 +637,43 @@ test('login is rate limited per address', async () => {
   let last = 0;
   for (let i = 0; i < 12; i++) last = (await call('POST', '/api/login', { token: 'guess' }, {})).status;
   assert.equal(last, 429);
+});
+
+test('bad tokens on the exposed doors are held back per address; good callers and this machine are not', async () => {
+  const srv = createServer(hq, fakeEngine(hq), { authFails: new AuthFailLimiter(3, 60_000) });
+  await new Promise<void>(r => srv.listen(0, '127.0.0.1', () => r()));
+  const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const post = async (path: string, token: string, from?: string): Promise<Response> => {
+    const res = await fetch(url + path, {
+      method: 'POST',
+      headers: { ...json, Authorization: `Bearer ${token}`, ...(from ? { 'X-Forwarded-For': from } : {}) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    await res.text();
+    return res;
+  };
+  try {
+    // A good caller behind the same proxy is never counted, however busy.
+    for (let i = 0; i < 6; i++) assert.equal((await post('/mcp', MUSE, '203.0.113.9')).status, 200);
+    for (let i = 0; i < 3; i++) assert.equal((await post('/mcp', 'guess', '198.51.100.7')).status, 401);
+    const held = await post('/api/bot/say', 'guess', '198.51.100.7');
+    assert.equal(held.status, 429, 'the fourth bad try from that address waits');
+    assert.ok(Number(held.headers.get('retry-after')) > 0);
+    assert.equal((await post('/hooks/github', 'x', '198.51.100.7')).status, 429);
+    assert.equal((await post('/mcp', MUSE, '203.0.113.9')).status, 200, 'other addresses carry on');
+    // Calls made directly on this machine (the box's own teammates) are never held back.
+    for (let i = 0; i < 5; i++) assert.equal((await post('/mcp', 'guess')).status, 401);
+    assert.equal((await post('/mcp', MUSE)).status, 200);
+  } finally {
+    srv.closeAllConnections();
+    await new Promise<void>(r => srv.close(() => r()));
+  }
+});
+
+test('the failed-token limiter opens again when its window ends', () => {
+  const l = new AuthFailLimiter(2, 1000);
+  l.fail('a', 0); l.fail('a', 10);
+  assert.equal(l.blocked('a', 20), 1);
+  assert.equal(l.blocked('b', 20), 0);
+  assert.equal(l.blocked('a', 1001), 0);
 });
