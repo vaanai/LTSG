@@ -15,6 +15,7 @@ import type { Box } from './helpers/scenario.ts';
 import type { TeammateConfig } from '../src/config.ts';
 
 process.env.HQ_MOCK_DELAY_MS = '30';
+process.env.HQ_MOCK_LIMIT_RESET_MS = '1500'; // a practice usage limit resets after 1.5 s
 
 let dir: string;
 let box: Box;
@@ -208,4 +209,76 @@ test('two Duet sessions race for one item: one claims it, the other is told plai
   assert.match(late.text, new RegExp(`#${id} isn't claimed by duet`));
   assert.match((await c.item(id)).item.result, /10 active testers/, 'the first handoff stands');
   await c.ok('POST', `/api/items/${later}/action`, { action: 'cancel' });
+});
+
+test('"ask for changes" goes back to the same session with his note, and a fresh merge card follows', async () => {
+  const c = box.client;
+  const id = await c.launch({ project_id: 'demo', title: 'Wording change', body: 'add a note' });
+  const first = await c.waitCard(id, 'merge');
+  await c.answer(first.id, 'changes', 'Make the note shorter.');
+  const second = await waitFor('a fresh merge card', async () => { const card = await c.openCard(id, 'merge'); return card && card.id !== first.id ? card : null; });
+  const d = await c.item(id);
+  const work = (d.runs as any[]).filter(r => r.role === 'builder' || r.role === 'retry').sort((x, y) => x.id - y.id);
+  assert.equal(work.length, 2);
+  assert.equal(work[1].resume_of, work[0].id, 'the same session carries on');
+  assert.ok(d.notes.some((n: any) => n.kind === 'owner' && n.body === 'Make the note shorter.'), 'his note is on the item');
+  assert.equal(d.item.failures, 0, 'asking for changes is not a failure');
+  const firstCard = (await c.ok('GET', `/api/decisions?item_id=${id}`)).decisions.find((x: any) => x.id === first.id);
+  assert.equal(firstCard.answer, 'changes');
+  await c.answer(second.id, 'merge');
+  await c.waitState(id, 'done');
+});
+
+test('a usage limit holds the teammate\'s work, says so once, and both items continue warm after the reset', async () => {
+  const c = box.client;
+  const since = (await c.ok('GET', '/api/events?limit=1')).events[0]?.id ?? 0;
+  // Paused while both are filed, so they start together and both meet the limit.
+  await c.ok('POST', '/api/control', { action: 'pause' });
+  const ids = [
+    await c.launch({ project_id: 'demo', title: 'Limited one', body: 'mock:limit add a note' }),
+    await c.launch({ project_id: 'demo', title: 'Limited two', body: 'mock:limit add a note' }),
+  ];
+  await c.ok('POST', '/api/control', { action: 'resume' });
+  await waitFor('both waiting for the limit', async () => {
+    for (const id of ids) {
+      const d = await c.item(id);
+      if (d.item.state !== 'queued' || !/limit/i.test(d.item.waiting_on ?? '')) return false;
+    }
+    return true;
+  });
+  const cards = await Promise.all(ids.map(id => c.waitCard(id, 'merge', 15_000)));
+  const events = (await c.ok('GET', `/api/events?after_id=${since}&limit=500`)).events as any[];
+  assert.equal(events.filter(e => e.type === 'limit.reached').length, 1, 'one line per limit window, not one per item');
+  assert.ok(events.some(e => e.type === 'limit.reset'));
+  for (const id of ids) {
+    const d = await c.item(id);
+    assert.equal(d.item.failures, 0, 'a limit is not the teammate\'s failure');
+    const work = (d.runs as any[]).filter(r => r.role === 'builder' || r.role === 'retry').sort((x, y) => x.id - y.id);
+    assert.equal(work.length, 2);
+    assert.match(work[0].error ?? '', /limit/i);
+    assert.equal(work[1].resume_of, work[0].id, 'continued warm on the same teammate');
+    assert.equal(work[1].model_requested, work[0].model_requested, 'never a weaker stand-in');
+  }
+  for (const card of cards) await c.answer(card.id, 'merge');
+  await Promise.all(ids.map(id => c.waitState(id, 'done')));
+});
+
+test('cancelling a split item cancels its pieces and clears their worktrees', async () => {
+  const c = box.client;
+  const id = (await c.ok('POST', '/api/ask', { text: 'Another two-part change SPLIT-IN-TWO', project_id: 'demo' })).item.id as number;
+  await c.answer((await c.waitCard(id, 'plan')).id, 'go');
+  const kids = await waitFor('two pieces', async () => {
+    const k = ((await c.ok('GET', '/api/items?project_id=demo&limit=300')).items as any[]).filter(i => i.parent_id === id);
+    return k.length === 2 ? k : null;
+  });
+  await Promise.all(kids.map(k => c.waitCard(k.id, 'merge')));
+  await c.ok('POST', `/api/items/${id}/action`, { action: 'cancel' });
+  for (const k of kids) {
+    await c.waitState(k.id, 'cancelled');
+    assert.equal(await c.openCard(k.id, 'merge'), undefined, 'its merge card is gone');
+    await waitFor(`#${k.id}'s worktree cleared`, async () => !(await c.item(k.id)).item.worktree);
+  }
+  assert.equal(await c.stateOf(id), 'cancelled');
+  const wts = sh(repo, 'worktree', 'list', '--porcelain');
+  for (const k of kids) assert.doesNotMatch(wts, new RegExp(`/worktrees/demo/${k.id}\\b`));
 });
