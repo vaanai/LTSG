@@ -100,7 +100,7 @@ export interface LaunchOpts {
   kind?: 'change' | 'research';
 }
 
-export type ItemAction = 'merge' | 'changes' | 'undo' | 'retry' | 'cancel' | 'reply' | 'raise' | 'lower' | 'stop';
+export type ItemAction = 'merge' | 'merge_anyway' | 'changes' | 'undo' | 'retry' | 'cancel' | 'reply' | 'raise' | 'lower' | 'stop';
 export type ControlAction = 'pause' | 'resume' | 'quiet' | 'normal' | 'restart';
 
 // What a teammate can do through the team tools (MCP).

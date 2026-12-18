@@ -1,0 +1,142 @@
+// The first items built from docs/NEXT.md: merging unverified work runs the
+// checks first, checks the builder edited are pointed out, the nightly backup,
+// the planner picking the project, the checks as the runner, and the weekly
+// look at who does what. Real engine, real git, the practice teammate.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { DEFAULT_SETTINGS } from '../src/config.ts';
+import type { Settings, Secrets, TeammateConfig } from '../src/config.ts';
+import { Store } from '../src/store/db.ts';
+import { Bus } from '../src/engine/hq.ts';
+import type { Hq } from '../src/engine/hq.ts';
+import { Engine } from '../src/engine/engine.ts';
+import type { Decision } from '../src/types.ts';
+
+process.env.HQ_MOCK_DELAY_MS = '30';
+
+let dir: string;
+let hq: Hq;
+let engine: Engine;
+
+const mock: TeammateConfig = {
+  id: 'mock', name: 'Practice teammate', adapter: 'mock', enabled: true, vendor: 'other', good_at: 'practice',
+  models: ['mock'], default_model: 'mock', default_effort: 'high', max_parallel: 4,
+};
+
+function makeRepo(name: string, files: Record<string, string> = {}): string {
+  const repo = join(dir, name);
+  execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+  const sh = (...a: string[]): string => execFileSync('git', a, { cwd: repo, encoding: 'utf8' });
+  sh('config', 'user.name', 'Test');
+  sh('config', 'user.email', 'test@example.com');
+  writeFileSync(join(repo, 'README.md'), `# ${name}\n`);
+  for (const [f, body] of Object.entries(files)) { mkdirSync(join(repo, f, '..'), { recursive: true }); writeFileSync(join(repo, f), body); }
+  sh('add', '.');
+  sh('commit', '-q', '-m', 'init');
+  return repo;
+}
+
+async function waitFor<T>(what: string, fn: () => T | null | undefined | false, ms = 15_000): Promise<T> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = fn();
+    if (v) return v;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+const openCard = (itemId: number, kind: Decision['kind']): Decision | undefined =>
+  hq.store.listDecisions({ status: 'open', item_id: itemId }).find(d => d.kind === kind);
+const state = (id: number): string => hq.store.getItem(id)!.state;
+
+before(() => {
+  dir = mkdtempSync(join(tmpdir(), 'hq-first-'));
+  const settings: Settings = {
+    ...structuredClone(DEFAULT_SETTINGS),
+    data_dir: join(dir, 'data'),
+    planner: { teammate: 'mock', model: 'mock', effort: 'high' },
+    reviewer: { teammate: 'mock', model: 'mock', effort: 'high', money_model: 'mock', money_effort: 'xhigh' },
+    plan_autostart_seconds: 3600,
+    teammates: [mock],
+  };
+  const secrets: Secrets = {
+    ownerToken: null, grokbotWebhookUrl: null, grokbotToken: null, grokApiKey: null, grokApiBase: 'http://grok.invalid',
+    telegramBotToken: null, telegramChatId: null, githubToken: null, githubWebhookSecret: null, mcpTokens: {},
+  };
+  const store = new Store(settings.data_dir);
+  hq = { settings, secrets, store, bus: new Bus(store) };
+  store.upsertProject({ id: 'demo', name: 'Demo', repo_path: makeRepo('demo'), default_branch: 'main', checks: ['test -f MOCK_NOTES.md'], merge: 'owner', brief: 'A practice project.' });
+  store.upsertProject({ id: 'strict', name: 'Strict', repo_path: makeRepo('strict'), default_branch: 'main', checks: ['echo "1 test failed: adds up" && test -f NEVER_THERE'], merge: 'owner', brief: 'Checks that never pass.' });
+  engine = new Engine(hq, { tickMs: 500 });
+  engine.start();
+});
+
+after(() => {
+  engine.stop();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---- 1. merging unverified work ----
+
+test('Merge on unverified work runs the checks first and merges when they pass', async () => {
+  const item = engine.launch({ project_id: 'demo', teammate: 'mock', title: 'Refused but fine', body: 'mock:deny' });
+  const card = await waitFor('unverified card', () => openCard(item.id, 'unverified'));
+  assert.ok(card.options.some(o => o.key === 'merge'), 'the unverified card offers to check and merge');
+  engine.itemAction(item.id, 'merge');
+  await waitFor('merged', () => state(item.id) === 'done');
+  assert.ok(hq.store.getItem(item.id)!.merge_sha);
+  const notes = hq.store.listNotes({ item_id: item.id });
+  assert.ok(notes.some(n => n.kind === 'check' && /Before merging/.test(n.body) && /passed: test -f MOCK_NOTES.md/.test(n.body)));
+  const events = hq.store.listEvents({ item_id: item.id });
+  assert.ok(events.some(e => e.type === 'item.checking' && e.data.before_merge === true));
+  assert.ok(!openCard(item.id, 'unverified'), 'the unverified card is gone once it merged');
+});
+
+test('when those checks fail it stays unmerged, says why on a card, and "merge anyway" is his to choose', async () => {
+  const item = engine.launch({ project_id: 'strict', teammate: 'mock', title: 'Refused and broken', body: 'mock:deny' });
+  const uv = await waitFor('unverified card', () => openCard(item.id, 'unverified'));
+  engine.answer(uv.id, 'merge', null, 'desk');
+  const card = await waitFor('checks-failed card', () => openCard(item.id, 'merge'));
+  assert.equal(state(item.id), 'unverified', 'nothing merged');
+  assert.match(card.question, /checks failed on #\d+, so I didn't merge it/);
+  assert.match(card.facts, /Failed: echo/);
+  assert.match(card.facts, /1 test failed: adds up/, 'the failing output is on the card');
+  assert.equal(card.default_key, null, 'it never merges by itself');
+  assert.equal(card.timeout_at, null);
+  assert.deepEqual(card.options.map(o => o.key), ['fix', 'merge_anyway', 'look']);
+  assert.ok(!openCard(item.id, 'unverified'), 'one card, not two');
+  const ev = hq.store.listEvents({ item_id: item.id }).find(e => e.type === 'item.merge_checks_failed');
+  assert.equal(ev?.importance, 'notable');
+  assert.equal(hq.store.getItem(item.id)!.merge_sha, null);
+
+  engine.answer(card.id, 'merge_anyway', null, 'desk');
+  await waitFor('merged anyway', () => state(item.id) === 'done');
+  assert.ok(hq.store.listNotes({ item_id: item.id }).some(n => /Merged anyway/.test(n.body)));
+});
+
+test('"send it back to fix" gives the failing output to the same session', async () => {
+  const item = engine.launch({ project_id: 'strict', teammate: 'mock', title: 'Refused, then fixed', body: 'mock:deny' });
+  await waitFor('unverified', () => openCard(item.id, 'unverified'));
+  engine.itemAction(item.id, 'merge');
+  const card = await waitFor('checks-failed card', () => openCard(item.id, 'merge'));
+  const before = hq.store.listRuns({ item_id: item.id }).length;
+  engine.answer(card.id, 'fix', null, 'desk');
+  await waitFor('another run', () => hq.store.listRuns({ item_id: item.id }).length > before);
+  const runs = hq.store.listRuns({ item_id: item.id });
+  assert.equal(runs[0].session_id, runs[runs.length - 1].session_id, 'warm: the same session');
+  await waitFor('settled', () => ['unverified', 'review', 'failed', 'queued'].includes(state(item.id)) && !hq.store.listRuns({ item_id: item.id, statuses: ['running', 'starting'] }).length);
+  engine.itemAction(item.id, 'cancel');
+});
+
+test('merge_anyway is an item action too', async () => {
+  const item = engine.launch({ project_id: 'strict', teammate: 'mock', title: 'Straight through', body: 'mock:deny' });
+  await waitFor('unverified', () => openCard(item.id, 'unverified'));
+  engine.itemAction(item.id, 'merge_anyway', 'I checked it by hand');
+  await waitFor('merged', () => state(item.id) === 'done');
+  assert.ok(!hq.store.listEvents({ item_id: item.id }).some(e => e.type === 'item.merge_checks_failed'), 'no checks ran');
+});

@@ -801,6 +801,7 @@ export class Engine implements EngineApi {
       facts: [`Refused: ${result.denials.join('; ')}`, result.handoff?.did ? `The teammate says: ${line(result.handoff.did, 400)}` : ''].filter(Boolean).join('\n'),
       options: [
         { key: 'retry', label: 'Retry with permissions fixed', effect: 'the same session tries those steps again' },
+        ...(item.branch ? [{ key: 'merge', label: 'Run the checks and merge', effect: 'merges only if the checks pass; if they fail, you hear why' }] : []),
         { key: 'look', label: "I'll look myself", effect: 'leaves it as it is; open the session from the item' },
         { key: 'drop', label: 'Drop it', effect: 'cancels the item' },
       ],
@@ -851,7 +852,7 @@ export class Engine implements EngineApi {
     const project = this.project(item.project_id);
     this.emit(item, 'item.checking', `Checking #${item.id}${project.checks.length ? `: ${project.checks.join(' && ')}` : ''}`, 'info');
     const review = this.reviewWanted(item, run) ? this.review(item, run) : Promise.resolve(null);
-    const checks = await runChecks(project.checks, item.worktree!, CHECK_TIMEOUT_MS);
+    const checks = await this.projectChecks(project, item.worktree!);
     item = this.item(itemId);
     if (item.state !== 'checking') return;
     this.note(item, null, 'check', describeChecks(checks), 'box', run.id);
@@ -961,17 +962,29 @@ export class Engine implements EngineApi {
   }
 
   // One merge per item at a time; the repo's queue keeps merges across items in order.
-  private async doMerge(itemId: number, via: string): Promise<void> {
+  // `force` is his explicit "merge anyway": an unverified item merges without its checks.
+  private async doMerge(itemId: number, via: string, force = false): Promise<void> {
     if (this.merging.has(itemId)) return;
     this.merging.add(itemId);
-    try { await this.mergeNow(itemId, via); } finally { this.merging.delete(itemId); }
+    try { await this.mergeNow(itemId, via, force); } finally { this.merging.delete(itemId); }
   }
 
-  private async mergeNow(itemId: number, via: string): Promise<void> {
+  private async mergeNow(itemId: number, via: string, force = false): Promise<void> {
     let item = this.item(itemId);
     if (item.state !== 'review' && item.state !== 'unverified') return; // moved on meanwhile
     const project = this.project(item.project_id);
     if (!item.branch || !git.isRepo(project.repo_path)) throw new EngineError(409, `#${itemId} has no branch to merge`);
+    // Unverified work never went through the checks: they run now, and it merges only if they pass.
+    if (item.state === 'unverified' && !force) {
+      if (!(await this.checkBeforeMerge(item, project))) return;
+      const fresh = this.item(itemId);
+      if (fresh.state !== 'unverified') return;
+      item.worktree = fresh.worktree; // it may have needed a new one to run the checks in
+    }
+    if (item.state === 'unverified' && force) {
+      this.note(item, null, 'owner', 'Merged anyway: he chose to merge without the checks passing.', 'owner');
+      if (item.worktree && existsSync(item.worktree)) await git.commitLeftovers(item.worktree, `#${item.id}: ${line(item.title, 70)}`);
+    }
     // A branch with nothing new would "merge" as a no-op, and its undo would revert someone else's commit.
     const ahead = await git.commitsAhead(project.repo_path, project.default_branch, item.branch);
     let out: git.MergeOutcome;
@@ -1020,6 +1033,52 @@ export class Engine implements EngineApi {
         options: [{ key: 'restart', label: 'Restart now' }, { key: 'later', label: 'Later' }], default_key: 'restart', risk: 'reversible',
       });
     }
+  }
+
+  // The checks an unverified item skipped, run when he asks to merge it. True when it may merge.
+  // When they fail it stays unverified and he gets a card with what failed; "merge anyway" stays his call.
+  private async checkBeforeMerge(item: Item, project: Project): Promise<boolean> {
+    let wt = item.worktree && existsSync(item.worktree) ? item.worktree : null;
+    if (!wt) {
+      const made = await git.ensureWorktree(project.repo_path!, this.worktreeBase(item), project.default_branch, { branch: item.branch! });
+      if (!made.ok) throw new EngineError(409, `couldn't set up #${item.id}'s branch to check it: ${line(made.stderr, 200)}`);
+      wt = made.path;
+      this.shareForRunner(project.repo_path!, wt);
+      item = this.set(item.id, { worktree: wt });
+    }
+    await git.commitLeftovers(wt, `#${item.id}: ${line(item.title, 70)}`);
+    this.emit(item, 'item.checking', `Running the checks on #${item.id} before merging it, since it was never verified${project.checks.length ? `: ${project.checks.join(' && ')}` : ''}`, 'info', { before_merge: true });
+    const checks = await this.projectChecks(project, wt);
+    const fresh = this.item(item.id);
+    this.note(fresh, null, 'check', `Before merging (it was unverified):\n${describeChecks(checks)}`);
+    if (checks.passed) {
+      this.emit(fresh, 'checks.passed', `Checks passed on #${item.id}${checks.note ? ` (${checks.note})` : ''}, so it merges`, 'info', { before_merge: true });
+      return true;
+    }
+    const bad = checks.results.find(r => !r.ok)!;
+    const output = failureOutput(checks);
+    this.emit(fresh, 'item.merge_checks_failed', `Didn't merge #${item.id}: the checks failed (${line(bad.cmd, 80)})`, 'notable', { cmd: bad.cmd, exit: bad.exit });
+    this.withdrawCards(item.id, ['unverified', 'merge']);
+    this.openCard({
+      item: fresh, kind: 'merge', question: `The checks failed on #${item.id}, so I didn't merge it. Merge anyway?`,
+      facts: [
+        `Failed: ${bad.cmd} (exit ${bad.exit ?? 'none'}, ${bad.seconds}s)`,
+        `Last lines:\n${lastLines(bad.output_tail, 12)}`,
+        'It was unverified because steps were refused during the run, so these checks are the only proof it works.',
+      ].join('\n'),
+      options: [
+        { key: 'fix', label: 'Send it back to fix', effect: 'the failing output goes to the same session' },
+        { key: 'merge_anyway', label: 'Merge anyway', effect: `merges into ${project.default_branch} without passing checks` },
+        { key: 'look', label: "I'll look first", effect: 'leaves it as it is' },
+      ],
+      default_key: null, risk: cardRisk(item.risks), group_key: 'merge', data: { failure: output },
+    });
+    return false;
+  }
+
+  // A project's checks in a worktree.
+  private projectChecks(project: Project, cwd: string): Promise<ChecksOutcome> {
+    return runChecks(project.checks, cwd, CHECK_TIMEOUT_MS);
   }
 
   // One more try, smarter each time: same session first, then the other vendor, then give up honestly.
@@ -1487,14 +1546,16 @@ export class Engine implements EngineApi {
         return;
       }
       case 'merge': {
-        if (!item || item.state !== 'review') return;
-        if (key === 'merge') { void this.doMerge(item.id, d.answered_via ?? 'desk').catch(err => this.boxProblem(item, 'merging', err)); return; }
+        if (!item || (item.state !== 'review' && item.state !== 'unverified')) return;
+        if (key === 'merge' || key === 'merge_anyway') { void this.doMerge(item.id, d.answered_via ?? 'desk', key === 'merge_anyway').catch(err => this.boxProblem(item, 'merging', err)); return; }
         if (key === 'changes') return this.continueWith(item, 'owner', note ?? 'Have another critical look at this before it merges.');
+        if (key === 'fix') return this.continueWith(item, 'checks', [this.kv<{ failure?: string }>(`card:${d.id}`)?.failure ?? 'The checks failed when he tried to merge this.', note ? `His note: ${note}` : ''].filter(Boolean).join('\n\n'));
         return; // look: stays waiting for him
       }
       case 'unverified': {
         if (!item) return;
         if (key === 'retry') return this.continueWith(item, 'denied', (this.kv<{ denials: string[] }>(`card:${d.id}`)?.denials ?? []).join('; '));
+        if (key === 'merge' && item.state === 'unverified') { void this.doMerge(item.id, d.answered_via ?? 'desk').catch(err => this.boxProblem(item, 'merging', err)); return; }
         if (key === 'drop') { this.itemAction(item.id, 'cancel', null); return; }
         return;
       }
@@ -1570,9 +1631,12 @@ export class Engine implements EngineApi {
       if (g) { g.decided = true; this.groups.delete(item.id); }
     };
     switch (action) {
-      case 'merge':
+      case 'merge': case 'merge_anyway':
+        // On unverified work, Merge runs the checks first; "merge anyway" is his explicit choice to skip them.
         if (item.state !== 'review' && item.state !== 'unverified') throw new EngineError(409, `#${item.id} isn't ready to merge (it's ${item.state})`);
-        void this.doMerge(item.id, 'desk').catch(err => this.boxProblem(item, 'merging', err));
+        if (this.merging.has(item.id)) throw new EngineError(409, `#${item.id} is already being merged`);
+        if (text) this.note(item, null, 'owner', text, 'owner');
+        void this.doMerge(item.id, 'desk', action === 'merge_anyway').catch(err => this.boxProblem(item, 'merging', err));
         return this.item(item.id);
       case 'changes':
         if (text) this.note(item, null, 'owner', text, 'owner');
@@ -1910,4 +1974,9 @@ function questionTimeoutMs(settings: Settings): number {
 function sameAccount(a: TeammateConfig, b: TeammateConfig): boolean {
   if (a.adapter !== 'claude' || b.adapter !== 'claude') return false;
   return (a.bin ?? 'claude') === (b.bin ?? 'claude') && (a.env?.CLAUDE_CONFIG_DIR ?? '') === (b.env?.CLAUDE_CONFIG_DIR ?? '');
+}
+
+// The last few non-empty lines of some output, for a card.
+function lastLines(text: string, n: number): string {
+  return text.split('\n').map(l => l.trimEnd()).filter(Boolean).slice(-n).map(l => line(l, 200)).join('\n');
 }
