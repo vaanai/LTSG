@@ -59,6 +59,17 @@ These are written to the docs and the code's best reading, but nobody has run th
 - **The runner (`hq-runner`) on the real server.** `install.sh --runner` has only been syntax-checked (`bash -n`; its sudoers text passes `visudo -c`). Still to see live: that sudo takes `--preserve-env=<list>` with `SETENV` and keeps `PATH` (or replaces it with its `secure_path`, which is fine for absolute paths); that the box's group changes take after the restart; that Claude Code as `hq-runner` commits in a worktree (shared git objects, `safe.directory`) and the box then cleans the worktree up (the `umask` rule); that Stop reaches a real Claude's subprocesses through real sudo; that the systemd drop-in really lets sudo run. First check: turn it on, restart, check the timeline shows no `runner.unavailable` alarm, then run one small item and read its Ran as ("as hq-runner"). Then watch that item's checks run: they go through `/bin/bash` as `hq-runner` (the sudoers line now names it), so the project's tools (`node`, `npm`, caches in the runner's home) have to work for that user too.
 - **The nightly backup on the server:** that the first one lands in `data/backups/` at 03:30 in the settings time zone, and that a restore from it (SETUP, "Backups") brings the box back.
 
+## Small gaps a last review found
+
+Nothing here loses work; each is a good first small item.
+
+- An **unverified** item whose merge he approved isn't picked back up after a crash mid-merge (only items in review are). Merge on the desk still works.
+- A merge interrupted by a crash blocks **other** items' merges until its own merge runs again (the cleanup only clears the same branch).
+- When a planner ran but named no project, the card says "no planner could pick", which isn't true. With `plan_autostart_seconds` at 0 or below, a guessed project starts without a card showing the pick. The planner can also pick a paused project.
+- Right after a restart, while the runner's self-check is still running, a best-of attempt can count its held checks as a failure (single items wait instead).
+- `startWork` can drop a stored follow-up note (checks feedback, his notes) if the box stops between reading it and starting the run. Redo after Undo is already safe.
+- Manual backup names mix the local day with a UTC time.
+
 ## Not built yet
 
 From the plan, not in the code:
