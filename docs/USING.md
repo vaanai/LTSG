@@ -10,7 +10,7 @@ Home answers "what needs me, and what's moving?" in one screen.
 
 - **Needs you.** Open cards, grouped by kind, risky ones first. Answer them right there.
 - **Moving.** What's being worked on, who's on it, the last thing it said.
-- **Stuck.** Items that went quiet, failed or got refused steps, and what they're waiting on ("Claude limit (resets 3:00 PM)", "you (retry or cancel)").
+- **Stuck.** Items that went quiet, failed or got refused steps, and what they're waiting on ("Claude limit (resets 3:00 PM)", "Claude needs signing in on the box", "you (retry or cancel)"). Work held for a sign-in isn't failing: it waits, the box checks again every 15 minutes, and **Resume** or **Retry** tells it you've signed in.
 - **Waiting.** Queued work and pull work for Duet or Muse.
 - **Done today.** Merged, answered, cancelled.
 - **Meters.** Runs going, runs and spend today.
@@ -105,7 +105,7 @@ The command bar lets the planner choose. **Launch** (`g l`) is for when you want
 Each project has a repo, checks, a merge mode, and two pieces of text the team reads on every run:
 
 - **Brief:** what you want from this project, in your words. The planner reads it every time it plans.
-- **Notes:** a short, living memory.
+- **Notes:** a short, living memory. You can edit them here, and the team keeps them current too: a teammate that learns something the next run should know rewrites them through the `update_project_notes` team tool. Each change shows on the timeline with who made it, why, and how many lines came and went, so you can see it and fix it.
 
 Keep both short. They're the team's memory and go into every context pack, so a long brief buries the point. Lessons the team learns pile up separately, as notes on the record.
 

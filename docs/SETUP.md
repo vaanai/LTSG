@@ -146,6 +146,7 @@ If the desk loads but every button says "cross-site request refused", the proxy 
 The units are in `deploy/` (`install.sh` already copied them):
 
 - **`hq.service`:** runs `node server/src/main.ts` as `hq` in `/srv/hq/app`, with `.env` loaded, `Restart=always`, and `~/.local/bin` on the PATH so it can find `claude` and `grok`.
+  Before each start it runs `scripts/prestart.ts`, which rebuilds the desk **only when the desk's sources are newer than the built copy** (after a self-merge that changed the desk, or a `git pull`). It installs the desk's packages if `package-lock.json` changed, typechecks, builds into `desk/dist.next`, and swaps it in only if everything passed. If anything fails, the old desk stays and the box starts anyway; the step can never stop the box from starting (each part has its own time limit, and the unit gives it up to 10 minutes). The result lands in `data/desk-build.json`, and the box puts it on the timeline once: **desk rebuilt** (info) or **desk build failed** (notable, with the end of the build output). When nothing changed it takes under a second.
 - **`hq-watchdog.service` + `hq-watchdog.timer`:** every 2 minutes, from outside the box, runs `scripts/watchdog.ts`. If `/health` fails twice in a row, or the box's heartbeat goes stale, it texts you on the Telegram alarm bot. Once per outage, and again when it's back.
 
 ```sh
@@ -187,6 +188,8 @@ CLAUDE_CODE_OAUTH_TOKEN=<the token>
 ```
 
 The box strips its own secrets from every teammate run, but passes this one through, because it's Claude's own login.
+
+**If the login lapses** (the token expires, is revoked, or was never set), runs fail with "Invalid API key · Please run /login" or a 401. The box treats that as a missing sign-in, not as bad work: Claude's queued work waits ("Claude needs signing in on the box"), nothing counts against the record, and you get **one** alarm per hold: "Claude isn't signed in on the box. Run `claude setup-token` as the hq user." Put the new token in `.env` and restart, or just press **Resume** or **Retry** on the desk once you've fixed it. Without that, the box lets one item through every 15 minutes to see whether the sign-in is back, and everything picks up when one gets through. Work for other teammates keeps going the whole time.
 
 **Why every run pins model and effort.** Two quiet downgrades happen on servers: a `setup-token` login with nothing else set falls back to **Sonnet**, and **Opus 5.5 runs at medium effort** unless told otherwise. So the box never leaves either to the default. Every run passes `--model` and `--effort` (and sets `CLAUDE_CODE_EFFORT_LEVEL`), loads your user, project and local settings (`--setting-sources user,project,local`, never `--bare`), and gets the team tools through its own `--mcp-config`. The example settings also raise Claude's shell timeouts from 2 minutes to 30 (up to 2 hours) and let it wait out a usage limit instead of dying (the `env` block on the `claude` teammate). The model and effort come from the plan or from what you pick on Launch; the starting points are in `hq.settings.json` (`planner`, `reviewer`, each teammate's `default_model` and `default_effort`).
 
@@ -278,7 +281,7 @@ ingress:
   - service: http_status:404
 ```
 
-**The honest tradeoff.** Those three paths become reachable by anyone on the internet. Each needs its own secret, the compares are constant-time, and the desk, the owner API and `/health` stay private. But there's no rate limit on `/mcp` or `/api/bot` yet (login has one). That's on the first-items list. Use long random tokens, and change one if it leaks: edit `.env`, restart.
+**The honest tradeoff.** Those three paths become reachable by anyone on the internet. Each needs its own secret, the compares are constant-time, and the desk, the owner API and `/health` stay private. Failed auth is rate-limited on all three: an address that sends 20 bad tokens or signatures within 10 minutes gets `429` until the window passes, while callers with a good token are never slowed. Behind Funnel or a tunnel the box sees the proxy's address, so it counts by the last `X-Forwarded-For` entry the proxy adds; that's the code's reading of how they forward, not yet watched on a live Funnel. There's no OAuth on `/mcp`, only bearer tokens. Use long random tokens, and change one if it leaks: edit `.env`, restart.
 
 ### D6. Telegram alarm
 
@@ -354,15 +357,15 @@ sudo -iu hq ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519
 sudo cat /home/hq/.ssh/id_ed25519.pub   # add as a deploy key with write access on the repo
 ```
 
-Use `git@github.com:...` remotes for those projects. Teammates run as the same user, so they could push with this key too. The sealed builder that would stop that isn't built yet. If a push fails, the merge still happens on the box and you get a "push failed" note. `GITHUB_TOKEN` in `.env` isn't used by anything yet.
+Use `git@github.com:...` remotes for those projects. Teammates run as the same user, so they could push with this key too (see [Teammates and the box's secrets](#teammates-and-the-boxs-secrets)). If a push fails, the merge still happens on the box and you get a "push failed" note. `GITHUB_TOKEN` in `.env` isn't used by anything yet.
 
 **Webhooks** (needs [D5](#d5-opening-only-the-public-paths)):
 
 1. In `hq.settings.json`:
    ```json
-   "github": { "enabled": true, "bot_login": "<the GitHub login the box's pushes show up as>", "label": "hq", "repos": { "you/LTSG": "hq" } }
+   "github": { "enabled": true, "label": "hq", "repos": { "you/LTSG": "hq" } }
    ```
-   Set `bot_login`. Otherwise every merge the box pushes looks like an outside push and opens a "Revert the outside push?" card.
+   The box remembers the commit of every push it makes (the last 300), so its own merges and undos never look like outside pushes, whatever login GitHub shows for them. `bot_login` is optional: set it to the GitHub login the box pushes as if you also want pushes from that login ignored when the box didn't make them (say, you push by hand with the same key).
 2. `GITHUB_WEBHOOK_SECRET=<openssl rand -hex 32>` in `.env`. Restart.
 3. On the repo: Settings → Webhooks → Add. Payload URL `https://<machine>.<tailnet>.ts.net:8443/hooks/github`, content type `application/json`, the same secret, events: Issues, Pushes, Check runs, Check suites.
 
@@ -383,7 +386,7 @@ The code supports both setups. Which one you get depends only on the `hq` projec
   bash /srv/hq/app/deploy/update.sh      # pulls from /srv/hq/repo, rebuilds the desk, restarts
   ```
   It prints what changed and how to go back. A bad merge can't take the box down, and Undo on the desk still works.
-- **Same copy, `repo_path: /srv/hq/app`.** Merges land in the code the box is running. After each one you get a **"Restart the box to run the change just merged?"** card; Restart exits with code 75 and systemd brings it back on the new code. Faster, but two catches today: desk changes don't show until someone runs `npm run build` (the restart doesn't rebuild), and a merge that breaks startup leaves nothing running to undo it with. The watchdog texts you; you'd fix it with `git revert` by hand.
+- **Same copy, `repo_path: /srv/hq/app`.** Merges land in the code the box is running. After each one you get a **"Restart the box to run the change just merged?"** card; Restart exits with code 75 and systemd brings it back on the new code. Faster, with one catch today: a merge that breaks startup leaves nothing running to undo it with. The watchdog texts you; you'd fix it with `git revert` by hand. Desk changes do show: the restart rebuilds the desk first when its sources changed ([Phase C](#phase-c-keep-it-running-systemd)), and a desk that fails to build leaves the old one up and says so on the timeline.
 
 Start with the separate copy. Switch when the record shows the team's merges to HQ hold up.
 
@@ -402,7 +405,7 @@ Add this to the `projects` list in `hq.settings.json` and restart (practice mode
 - Set `"remote": null` if `/srv/hq/repo` has no push access yet. `update.sh` pulls from the local copy, so pushing is optional.
 - `checks` run in the teammate's worktree after it finishes; a failure goes back to the same session with the output.
 - `merge: "owner"` means a card asks you. `"auto"` lets the box merge after the checks pass, except outside text, risky work, or a reviewer with concerns.
-- Projects in settings are read when they're first created. After that, change brief, notes, checks, merge and pause on the desk (**Projects**). To change `repo_path`, `remote` or `default_branch` later, use the API:
+- A project in settings is created on the first start that sees it. After that, the desk wins: anything you change on the desk (**Projects**) stays changed, whatever settings say. A field you never touched on the desk follows settings: change it in `hq.settings.json`, restart, and it updates. A field settings add later fills in only if it's empty. Removing a project from settings doesn't delete it. To change `repo_path`, `remote` or `default_branch` without editing settings, use the API:
   ```sh
   curl -s -X PATCH http://127.0.0.1:7420/api/projects/hq -H "Authorization: Bearer $HQ_OWNER_TOKEN" \
        -H 'content-type: application/json' -d '{"remote":"origin"}'
@@ -420,6 +423,21 @@ Anything the planner tags as touching money waits for you on the plan card, gets
 
 ---
 
+## Teammates and the box's secrets
+
+Plainly: **teammates run as the same `hq` user as the box.** A Claude or Grok run is a process on this server with the same file access as the box itself. A run that went looking could read `/srv/hq/app/.env` (the owner token, Grok Bot's token, the Telegram token, the webhook secret, the team-tool tokens), read `data/hq.db`, or push with the deploy key. Nothing walls them off today.
+
+**What exists today, and what it does and doesn't do.** The box strips its own secrets out of every teammate's environment and every check's environment: the owner, Grok Bot, Grok API, Telegram, GitHub and team-tool tokens. Claude's login token passes through, because Claude needs it. So a teammate doesn't get the secrets handed to it, and one that runs `env` won't see them. That stops accidents (a secret pasted into a log, a test that prints its environment). It doesn't stop a run that opens `.env` on purpose. A few cheap steps help on top of that:
+
+- `.env` is readable only by `hq` (`install.sh` sets `chmod 600`), so other users on the server can't read it. Keep it that way.
+- Give each repo its own deploy key with write access to that repo only, never your personal SSH key or a token for your whole account.
+- Keep money keys (PM's wallet) off this server entirely.
+- Change a token if a run's log ever shows it: edit `.env`, restart.
+
+**Not built yet: the real fix.** Run teammate processes as a separate `hq-runner` user that can read the worktrees it's given and nothing under `/srv/hq/app` (no `.env`, no `hq.db`, no deploy key), or run each teammate in a container with only its worktree mounted and an outbound allowlist. Either one means a run can't read the box's secrets even if it tries. It's on the list in [NEXT.md](NEXT.md#not-built-yet).
+
+---
+
 ## Where things live on the server
 
 | Path | What |
@@ -428,6 +446,7 @@ Anything the planner tags as touching money waits for you on the plan card, gets
 | `/srv/hq/app/data/hq.db` | Everything the box knows: items, runs, cards, events, notes (SQLite). |
 | `/srv/hq/app/data/runs/<id>/` | Each run's raw output log and its team-tools config. |
 | `/srv/hq/app/data/worktrees/` | Each item's own git worktree while it's being worked on. |
+| `/srv/hq/app/data/desk-build.json` | How the last desk rebuild before start went. |
 | `/srv/hq/repo` | The team's copy of this repo (the `hq` project). |
 | `/srv/hq/play` | The practice Playground repo. |
 | `/home/hq/.claude` | Claude Code's settings and sessions for the `hq` user. |

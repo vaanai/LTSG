@@ -4,7 +4,7 @@ HQ is a switchboard, not an AI. It's one Node program on your server that holds 
 
 ## The switchboard in plain words
 
-**Events, not timers.** Things move the moment something happens: you ask, a run ends, a check fails, you answer a card. A 30-second tick only catches what slipped through (a card whose timer ran out, a teammate gone quiet, a usage limit that reset).
+**Events, not timers.** Things move the moment something happens: you ask, a run ends, a check fails, you answer a card. A 30-second tick only catches what slipped through (a card whose timer ran out, a teammate gone quiet, a usage limit that reset). Everything that happens is an event on the timeline; the types (`limit.reached`, `login.needed`, `item.merge_failed`, `project.repo_missing` and the rest) are listed in [API.md](API.md#event-types).
 
 **One inbox.** Every decision lives once, on the box. The desk and Grok Bot are two views of it. Answer in one place and it's gone from the other. While you're at the desk, Grok Bot stays quiet except for alarms.
 
@@ -21,6 +21,8 @@ HQ is a switchboard, not an AI. It's one Node program on your server that holds 
 **Several pieces.** A plan with more than one piece becomes child items that run in parallel. The parent finishes when they all do.
 
 **Best of N.** For hard or once-failed code work, the planner (or you on Launch) can ask for 2 or 3 parallel attempts. If a teammate from the other vendor is on, attempts alternate between vendors. Each runs on its own branch. Once one passes and none are still checking, the smallest passing change wins, and the others are stopped and cleaned up.
+
+**Team tools.** Every teammate the box starts, and Duet and Muse, can reach the box through the team tools (MCP at `/mcp`, listed in [API.md](API.md#team-tools-post-mcp)): see the board, file work, claim and hand off, ask you a question, add a note or lesson, rewrite a project's short **Notes** (`update_project_notes`, which shows on the timeline with who, why and what changed), and wake an item. Waking a stuck, failed or unverified item gives it a fresh count, like your **Retry**.
 
 **Pull teammates.** Duet and Muse aren't started by the box. Work routed to them waits on the board until they `claim` it through the team tools and finish with `handoff`. If nobody picks it up for a day, you hear about it.
 
@@ -49,7 +51,9 @@ HQ is a switchboard, not an AI. It's one Node program on your server that holds 
 
 **A usage limit.** A run that stops at a vendor's usage or rate limit didn't fail on its merits. Its work waits for the reset, on the same teammate and model, and continues warm. Everyone else keeps going. You get one line per limit window. Limit stops don't count against the record.
 
-**The box restarts.** Runs that were going are marked "box restarted". Their items pick up again, continuing the same session where the teammate supports it.
+**A missing sign-in.** A run that stops because its tool isn't signed in on the box ("Please run /login", an invalid API key, a 401) didn't fail on its merits either. The box holds that teammate's queued work (and any teammate sharing the same login), marks it "Claude needs signing in on the box", and raises one alarm for the hold: "Claude isn't signed in on the box. Run `claude setup-token` as the hq user." Every 15 minutes it lets one item through to see whether the sign-in is back; your **Resume** or **Retry** clears the hold at once. When a run gets through, everything picks up. Sign-in stops don't count against the record.
+
+**The box restarts.** Runs that were going are marked "box restarted". Their items pick up again, continuing the same session where the teammate supports it. Before each start, systemd runs `scripts/prestart.ts`, which rebuilds the desk only if its sources are newer than the built copy, swaps the new build in only if it passed, and never stops the box from starting. The result shows on the timeline.
 
 **Owner stuff.** Pause stops anything new from starting (runs already going finish). Quiet mode holds back everything but cards and alarms. Neither cancels work.
 
@@ -76,7 +80,8 @@ Only a few things live in code, because a mistake there can't be taken back, or 
 - **Refused steps mean unverified.**
 - **The box merges, not the teammates.** Work lands only through the merge queue.
 - **A limit means wait, never downgrade.**
-- **The box's secrets never reach a teammate.**
+- **The box's secrets never reach a teammate's environment.** (Teammates still run as the same `hq` user, so this isn't a wall; SETUP explains.)
+- **Bad tokens get slowed down.** The doors that face the internet (`/mcp`, `/api/bot`, `/hooks/github`) answer `429` to an address after 20 failed tries in 10 minutes. Good tokens are never counted.
 
 Everything else is judgment: what an ask really is, who's best for it, which model and effort, how to split it, whether a change needs a second look, what to file as a follow-up, what's worth a lesson, when to ask you. The prompts in `prompts/` explain the purpose and leave the call to the teammate. They aren't rule lists, on purpose. Rules give an agent something to hide behind.
 
@@ -85,6 +90,10 @@ Everything else is judgment: what an ask really is, who's best for it, which mod
 The record is information, never a score that gates anything. **Team** shows it per teammate, per model, per kind of work, over 30 days: runs, succeeded, failed, unverified, merged, undone, how often it asked for a review or chose to skip one (and how many skipped ones were later undone), average cost and time.
 
 The planner reads a short digest of the last 14 days every time it plans ("Claude on opus, change: 12 runs, 9 merged, 1 undone…"), along with the project's lessons. That's how routing learns without anyone writing a rule.
+
+**Projects from settings.** A project listed in `hq.settings.json` is created on the first start that sees it. The box remembers what settings last said for each field, so on later starts a field follows settings only while nobody changed it on the desk; the desk's edit always wins. Removing a project from settings never deletes it.
+
+**The box's own pushes.** Each time the box pushes (a merge, an undo, a revert) it remembers the commit it pushed. A GitHub push whose head is one of those is the box's own and never opens an "outside push" card, with or without `github.bot_login`.
 
 **Home** shows four numbers for the last 7 days: median pickup time (asking to a teammate starting), retries per merged change, share of merges later undone, and how many decisions you made.
 
@@ -95,6 +104,7 @@ server/src/
   main.ts              entry point: settings, store, engine, bridges, HTTP server, serves the desk
   config.ts            reads hq.settings.json and .env; defaults for every setting
   lifecycle.ts         clean shutdown and restart (exit code 75)
+  deskbuild.ts         rebuilds the desk before start when its sources changed; keeps the old one if the build fails
   types.ts             shared shapes: Item, Run, Decision, Event, Note, Project, Handoff, RanAs
   store/db.ts          the SQLite store (node:sqlite): one file, no ORM
   engine/
@@ -105,7 +115,8 @@ server/src/
     runner.ts          starts runs, per-run team-tool tokens, progress events, saves results
     checks.ts          runs a project's checks in a worktree, keeps the failing output
     git.ts             worktrees, merge, revert, push; one queue per repo
-    holds.ts           what makes work wait without failing: usage limits, a missing repo
+    holds.ts           what makes work wait without failing: usage limits, a missing sign-in, a missing repo
+    pushes.ts          remembers the commits the box pushed, so they never look like outside pushes
     views.ts           board, item summaries, the record, the four numbers, "since you left"
     hq.ts              the event bus, logging, owner presence
     util.ts            small shared helpers, prompt loading
@@ -116,11 +127,11 @@ server/src/
     claude.ts          Claude Code headless, stream-json, Ran-as proof
     grok-cli.ts        Grok Build CLI (format unverified)
     grok-cloud.ts      Grok Build cloud agents API (shapes unverified)
-    limits.ts          reading usage-limit messages and their reset times
+    limits.ts          reading usage-limit and not-signed-in messages, and reset times
     mock.ts            the practice teammate
   api/
     router.ts          tiny router, body parsing, input checks
-    auth.ts            owner cookie and token, Grok Bot and team-tool bearer tokens, rate limit
+    auth.ts            owner cookie and token, Grok Bot and team-tool bearer tokens, login and failed-auth rate limits
     routes.ts          the desk's API (docs/API.md)
     bot.ts             Grok Bot's routes, with read-aloud text
     sse.ts             the live event stream, with replay on reconnect
@@ -131,6 +142,7 @@ server/src/
     alarm.ts           Telegram alarms and the heartbeat
     github.ts          webhooks: labelled issues, outside pushes, checks
 scripts/watchdog.ts    run outside the box every 2 min; texts you if it's down
+scripts/prestart.ts    systemd's ExecStartPre: the desk rebuild, never blocks the start
 prompts/               company.md, planner.md, reviewer.md, retry.md (read fresh every run)
 desk/                  the web app (Vite + React), built into desk/dist
 deploy/                systemd units, install, update and practice scripts
@@ -145,6 +157,7 @@ Everything is under `data_dir` (`data/` in the box's folder unless you set it):
 - **`worktrees/<project>/<item>`:** each item's git worktree while it's worked on; removed after merge or cancel. They borrow the main checkout's `node_modules`.
 - **`scratch/<item>`:** a working folder for research on projects without a repo.
 - **`watchdog.json`:** the watchdog's memory between checks.
+- **`desk-build.json`:** how the last desk rebuild before start went.
 
 ## Adding a teammate adapter
 
@@ -155,7 +168,7 @@ An adapter is how the box talks to one kind of tool. The engine never cares whic
    - Call `onProgress` with the session id, a `ran_as` built from what the tool *reported*, a short `line` for the desk, and a `wheel` (a command or link for taking over).
    - Put anything weaker than asked for in `ran_as.warnings`. If you can't confirm what loaded, say that as a warning too.
    - Return `unverified` with `denials` if any step was refused. Return the final text and `parseHandoff(text)`.
-   - If it stopped at a usage limit, set `limit` (see `limits.ts`) so the work waits instead of failing.
+   - If it stopped at a usage limit, set `limit` (see `limits.ts`) so the work waits instead of failing. If it stopped because the tool isn't signed in, set `login` and use `loginError()` for the error, so the work is held instead of failed.
    - For a local CLI, use `runProc` and `teammateEnv` from `proc.ts`: clean environment, its own process group, raw log, wall clock.
 2. **Register it** in `adapters/index.ts` and add its id to the `adapter` type in `config.ts`.
 3. **Add a teammate** that uses it in `hq.settings.json`: id, name, vendor, `good_at` (the planner reads this), models strongest first, defaults, `max_parallel`.

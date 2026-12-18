@@ -10,6 +10,8 @@ All shapes are defined in `server/src/types.ts` and `server/src/engine/contract.
 - **GitHub:** `POST /hooks/github` checks `X-Hub-Signature-256` with `GITHUB_WEBHOOK_SECRET`.
 - `GET /health` is open: `{ok, version, uptime_s, paused}`.
 
+**Bad tokens are rate-limited.** `POST /api/login` allows a handful of tries per address. The three doors that can face the internet (`/mcp`, `/api/bot/*`, `/hooks/github`) count failed auth per address: after 20 bad tokens or signatures in 10 minutes, that address gets `429` with `Retry-After` until the window passes. A good token never counts, and a caller with a good token is never held back, so a teammate making many calls is fine. The address is the caller's IP; behind Tailscale serve/funnel it's the last `X-Forwarded-For` entry the proxy added. A plain local request with no proxy headers isn't limited.
+
 ## Owner routes (`/api/...`)
 
 | Method | Path | Body / query | Returns |
@@ -20,7 +22,7 @@ All shapes are defined in `server/src/types.ts` and `server/src/engine/contract.
 | POST | /presence | | `{ok}` (desk calls every 60 s while visible; records `owner_seen_at`) |
 | GET | /board | | `Board` |
 | POST | /ask | `{text, project_id?}` | `{item}` — the command bar. The planner decides what kind of thing it is |
-| POST | /launch | `LaunchOpts` | `{item}` — start a teammate directly with every setting chosen |
+| POST | /launch | `LaunchOpts` | `{item}` — start a teammate directly. `project_id`, `teammate` and `body` are required; `model` and `effort` are optional and default to the teammate's `default_model` / `default_effort`; `title`, `attempts` (best of N), `review` and `kind` are optional |
 | GET | /items | `?project_id&state&limit` | `{items: ItemSummary[]}` |
 | GET | /items/:id | | `ItemDetail` |
 | GET | /items/:id/diff | | `{patch}` (unified diff against the project's default branch) |
@@ -40,6 +42,58 @@ All shapes are defined in `server/src/types.ts` and `server/src/engine/contract.
 | GET | /events | `?after_id&item_id&limit` | `{events}` |
 | GET | /stream | | Server-sent events. Each message: `event: hq`, `data: HqEvent`. A `: ping` comment every 25 s |
 | GET | /settings | | `{settings, secrets_set: {name: boolean}}` (never the secret values) |
+
+## Team tools (`POST /mcp`)
+
+MCP over plain HTTP (JSON-RPC 2.0, protocol `2025-06-18`), batches allowed. Teammates the box starts get it through `--mcp-config` with a per-run token; Duet and Muse connect with their `HQ_MCP_TOKEN_<NAME>`. The tools (input schemas in `server/src/integrations/mcp.ts`):
+
+| Tool | What it does |
+|---|---|
+| `board` | Projects, open items and how many cards wait for the owner |
+| `item_context` | One item in full: plan, runs, notes, decisions |
+| `file_item` | Files new work in a project (`outside_text` if it came from outside) |
+| `next_work` | Work assigned to the caller (pull teammates) that waits to be claimed |
+| `claim` | Takes an item |
+| `handoff` | Finishes an item: what was done, evidence, what's open, review wanted, follow-ups, lesson |
+| `ask_owner` | Puts a question to the owner as a card, with choices and an optional default |
+| `add_note` | Adds a note or lesson to an item or project |
+| `update_project_notes` | Replaces a project's short **Notes** with a new version. Needs `project_id`, `notes` (under 4,000 characters; the description asks for short) and `why`. The owner sees each change on the timeline as a `project.notes_updated` event with who, why and how many lines came and went |
+| `wake` | Nudges an item that's waiting or stuck. On a `stuck`, `failed` or `unverified` item it gives a fresh chance the way the desk's **Retry** does: the failure count starts over |
+
+## Event types
+
+Every event has `type`, `importance` (`info`, `notable`, `needs_owner`, `alarm`), a one-line `summary` and `data`. Alarms also go to Telegram. The types, by family:
+
+| Type | Importance | Means |
+|---|---|---|
+| `item.created`, `item.planning`, `item.queued`, `item.ready`, `item.checking`, `item.split`, `item.switched`, `item.requeued`, `item.woken` | info | An item moved along |
+| `item.answered`, `item.done`, `item.merged` | info / notable | It finished |
+| `item.failed`, `item.stuck`, `item.unverified`, `item.stopped`, `item.cancelled`, `item.undone` | info / notable | It didn't land, or you stopped it |
+| `item.attempts`, `item.attempt_won`, `item.attempt_failed` | info | Best of N |
+| `item.merge_conflict` | notable | A merge conflicted; the branch goes back to its session |
+| `item.merge_failed` | notable | A merge couldn't happen; the card comes back |
+| `item.waiting`, `item.waiting_long` | info / notable | Waiting on someone, or waiting too long |
+| `item.waiting_limit` | info | Waits for a teammate's usage limit to reset (`data.resets_at`) |
+| `item.waiting_login` | info | Waits until the teammate's tool is signed in on the box |
+| `limit.reached` | notable | A teammate hit a usage limit; one per limit window |
+| `limit.reset` | info | The limit reset; waiting items pick up again |
+| `login.needed` | alarm | A teammate's tool isn't signed in on the box (for Claude: run `claude setup-token` as the `hq` user). Once per hold, not per item |
+| `login.cleared` | info | The sign-in hold ended: a run got through (`data.why: "signed_in"`) or you pressed Resume or Retry (`"owner"`) |
+| `run.started`, `run.progress`, `run.finished` | info | A run's life |
+| `run.ran_as_warning` | notable | A run started weaker than asked for |
+| `review.done` | info | A reviewer's verdict |
+| `decision.opened`, `decision.answered`, `decision.withdrawn` | needs_owner / info | Cards |
+| `note.added` | info | A note or lesson was filed |
+| `project.created`, `project.updated` | info | Project changes from the desk or settings |
+| `project.notes_updated` | info | A teammate rewrote a project's Notes (`data`: `why`, `added`, `removed`, `before`, `after`) |
+| `project.repo_missing` | notable | A project's repo isn't there; its code work waits |
+| `project.repo_found` | info | The repo is back |
+| `github.push_to_main`, `github.check`, `push.reverted` | notable / info | Outside pushes and checks from GitHub. The box's own pushes never count as outside |
+| `grokbot.unreachable` | alarm | Posts to Grok Bot keep failing |
+| `desk.rebuilt` | info | The desk was rebuilt before this start |
+| `desk.build_failed` | notable | The rebuild before start failed; the old desk is still served (`data.output` has the tail) |
+| `box.started`, `box.restarting`, `box.paused`, `box.resumed`, `box.quiet`, `box.normal` | info | The box itself |
+| `box.problem` | alarm | The box hit a problem it couldn't handle |
 
 ## Grok Bot routes (`/api/bot/...`)
 
