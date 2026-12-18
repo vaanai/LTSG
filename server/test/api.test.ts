@@ -20,6 +20,7 @@ import { startGrokbot } from '../src/integrations/grokbot.ts';
 import { startAlarms } from '../src/integrations/alarm.ts';
 import { sseOptions } from '../src/api/sse.ts';
 import { summarize } from '../src/api/routes.ts';
+import { rememberPush } from '../src/engine/pushes.ts';
 
 const OWNER = 'owner-secret-token';
 const BOT = 'grokbot-secret-token';
@@ -479,6 +480,19 @@ test('GitHub hook: signature, issues, pushes, checks', async () => {
 
   const byBox = await gh('push', { ref: 'refs/heads/main', repository, sender: { login: 'hq-bot' }, commits: [{}] });
   assert.equal(byBox.body.ignored, 'pushed by the box');
+  // With no bot login set, the box still knows its own pushes by the commit it remembers pushing.
+  const login = hq.settings.github.bot_login;
+  hq.settings.github.bot_login = '';
+  try {
+    const sha = 'c0ffee'.repeat(6) + 'abcd';
+    rememberPush(hq, sha);
+    const own = await gh('push', { ref: 'refs/heads/main', repository, sender: { login: 'deploy-key-user' }, commits: [{}], before: 'a'.repeat(40), after: sha });
+    assert.equal(own.body.ignored, 'pushed by the box');
+    const other = await gh('push', { ref: 'refs/heads/main', repository, sender: { login: 'deploy-key-user' }, commits: [{}], before: sha, after: 'b'.repeat(40) });
+    assert.equal(hq.store.getEvent(other.body.event_id)!.type, 'github.push_to_main', 'a commit the box never pushed is an outside push');
+  } finally {
+    hq.settings.github.bot_login = login;
+  }
   const pushed = await gh('push', { ref: 'refs/heads/main', repository, sender: { login: 'vaan' }, commits: [{}, {}], before: 'a', after: 'b' });
   const ev = hq.store.getEvent(pushed.body.event_id)!;
   assert.equal(ev.type, 'github.push_to_main');

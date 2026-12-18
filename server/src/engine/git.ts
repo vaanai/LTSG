@@ -175,8 +175,14 @@ export function merge(repo: string, branch: string, base: string, message: strin
   });
 }
 
-export function push(repo: string, remote: string, branch: string): Promise<GitOut> {
-  return withRepo(repo, () => git(repo, ['push', remote, branch], 300_000));
+// `onSha` hears which commit is about to go out, before it does, so the box can
+// recognise its own push when GitHub reports it.
+export function push(repo: string, remote: string, branch: string, onSha?: (sha: string) => void): Promise<GitOut> {
+  return withRepo(repo, async () => {
+    const head = await git(repo, ['rev-parse', `refs/heads/${branch}`]);
+    if (head.ok && onSha) onSha(head.stdout.trim());
+    return git(repo, ['push', remote, branch], 300_000);
+  });
 }
 
 // Undoes a merge commit with a new commit (history keeps both).
@@ -193,7 +199,7 @@ export function revertMerge(repo: string, sha: string, base: string): Promise<{ 
 }
 
 // Undoes a range of commits someone pushed to the remote's default branch.
-export function revertPushed(repo: string, remote: string, base: string, before: string, after: string): Promise<{ ok: boolean; error?: string }> {
+export function revertPushed(repo: string, remote: string, base: string, before: string, after: string, onSha?: (sha: string) => void): Promise<{ ok: boolean; error?: string }> {
   return withRepo(repo, async () => {
     const steps: string[][] = [
       ['fetch', remote, base],
@@ -208,6 +214,8 @@ export function revertPushed(repo: string, remote: string, base: string, before:
         return { ok: false, error: `git ${s[0]} failed: ${(out.stderr || out.stdout).trim().slice(-800)}` };
       }
     }
+    const head = await git(repo, ['rev-parse', 'HEAD']);
+    if (head.ok && onSha) onSha(head.stdout.trim());
     const p = await git(repo, ['push', remote, base], 300_000);
     return p.ok ? { ok: true } : { ok: false, error: `reverted locally but the push failed: ${p.stderr.trim().slice(-800)}` };
   });

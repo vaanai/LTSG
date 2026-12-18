@@ -19,6 +19,8 @@ import { detectLimit, parseReset, nextClockTime } from '../src/adapters/limits.t
 import { createGrokCloudAdapter } from '../src/adapters/grok-cloud.ts';
 import { parsePlan, normalizePlan, heuristicPlan } from '../src/engine/planner.ts';
 import { runChecks } from '../src/engine/checks.ts';
+import * as git from '../src/engine/git.ts';
+import { rememberPush, pushedByBox } from '../src/engine/pushes.ts';
 import type { Decision, Item } from '../src/types.ts';
 
 process.env.HQ_MOCK_DELAY_MS = '40';
@@ -538,4 +540,20 @@ test('a teammate keeps the project notes current through the team tools, and the
   const before = hq.store.listEvents({ limit: 1000 }).length;
   engine.ops.updateProjectNotes('mock', { project_id: 'demo', notes: p.notes, why: 'same' });
   assert.equal(hq.store.listEvents({ limit: 1000 }).length, before, 'no change, no event');
+});
+
+test('the box remembers the commits it pushes, so GitHub reports of them are not outside pushes', async () => {
+  const bare = join(dir, 'remote.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  sh(repo, 'remote', 'add', 'origin', bare);
+  try {
+    const out = await git.push(repo, 'origin', 'main', sha => rememberPush(hq, sha));
+    assert.ok(out.ok, out.stderr);
+    const head = sh(bare, 'rev-parse', 'main').trim();
+    assert.ok(pushedByBox(hq, head));
+    assert.ok(!pushedByBox(hq, '0'.repeat(40)));
+    assert.ok(!pushedByBox(hq, 'f'.repeat(40)));
+  } finally {
+    sh(repo, 'remote', 'remove', 'origin');
+  }
 });

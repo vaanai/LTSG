@@ -1,5 +1,6 @@
 // GitHub webhooks. Issues labelled "hq" become work; pushes to a default
-// branch that didn't come from the box are flagged (the engine decides what
+// branch that didn't come from the box (by login, or by a commit the box
+// remembers pushing) are flagged (the engine decides what
 // to do about them); finished checks are passed along as events.
 import { createHmac } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -10,6 +11,7 @@ import type { Settings } from '../config.ts';
 import { Router, HttpError } from '../api/router.ts';
 import type { Ctx } from '../api/router.ts';
 import { safeEqual } from '../api/auth.ts';
+import { pushedByBox } from '../engine/pushes.ts';
 
 type Obj = Record<string, any>; // GitHub payloads are big and loose; read them defensively
 
@@ -81,7 +83,8 @@ function onPush(hq: Hq, gh: GithubSettings, p: Obj, repo: string): unknown {
   const branch = p.repository?.default_branch;
   if (!branch || p.ref !== `refs/heads/${branch}`) return { ok: true, ignored: 'not the default branch' };
   const sender = String(p.sender?.login ?? p.pusher?.name ?? 'someone');
-  if (gh.bot_login && sender === gh.bot_login) return { ok: true, ignored: 'pushed by the box' };
+  // The box's own pushes: by its login when one is set, and always by the commit it remembers pushing.
+  if ((gh.bot_login && sender === gh.bot_login) || pushedByBox(hq, p.after)) return { ok: true, ignored: 'pushed by the box' };
   const commits = Array.isArray(p.commits) ? p.commits.length : 0;
   const project_id = projectForRepo(hq, repo);
   const ev = hq.bus.emit({

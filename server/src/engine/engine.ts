@@ -21,6 +21,7 @@ import type { TeammateConfig, Settings } from '../config.ts';
 import { heldUntil, limitOwner, repoMissing, codeKind } from './holds.ts';
 import type { AdapterDeps } from '../adapters/index.ts';
 import { requestRestart } from '../lifecycle.ts';
+import { rememberPush } from './pushes.ts';
 import { Runner } from './runner.ts';
 import { Views, FINAL_STATES } from './views.ts';
 import * as git from './git.ts';
@@ -953,7 +954,7 @@ export class Engine implements EngineApi {
     item = this.set(itemId, { state: 'done', merge_sha: out.sha, result: h?.did ?? item.result ?? 'Merged.' });
     this.emit(item, 'item.merged', `Merged #${item.id}: ${item.title}`, 'notable', { sha: out.sha, via });
     if (project.remote) {
-      const p = await git.push(project.repo_path, project.remote, project.default_branch);
+      const p = await git.push(project.repo_path, project.remote, project.default_branch, sha => rememberPush(this.hq, sha));
       if (!p.ok) this.emit(item, 'push.failed', `Merged #${item.id} locally, but pushing to ${project.remote} failed: ${line(p.stderr, 200)}`, 'notable');
     }
     if (item.worktree) { await git.removeWorktree(project.repo_path, item.worktree); this.set(itemId, { worktree: null }); }
@@ -1282,7 +1283,7 @@ export class Engine implements EngineApi {
         if (data?.type === 'revert_push' && key === 'revert') {
           const p = this.hq.store.getProject(data.project_id);
           if (!p?.repo_path || !p.remote) return;
-          void git.revertPushed(p.repo_path, p.remote, p.default_branch, data.before, data.after).then(r => {
+          void git.revertPushed(p.repo_path, p.remote, p.default_branch, data.before, data.after, sha => rememberPush(this.hq, sha)).then(r => {
             this.hq.bus.emit({ type: r.ok ? 'push.reverted' : 'box.problem', importance: r.ok ? 'notable' : 'alarm', project_id: p.id,
               summary: r.ok ? `Reverted the outside push to ${p.default_branch} on ${p.name}` : `Couldn't revert the outside push on ${p.name}: ${r.error}` });
           });
@@ -1354,7 +1355,7 @@ export class Engine implements EngineApi {
           if (text) this.note(it, null, 'owner', `Undone: ${text}`, 'owner');
           this.emit(it, 'item.undone', `Undid #${item.id}: ${item.title}`, 'notable', { revert_sha: r.sha, merge_sha: item.merge_sha });
           if (project.remote) {
-            const p = await git.push(project.repo_path!, project.remote, project.default_branch);
+            const p = await git.push(project.repo_path!, project.remote, project.default_branch, sha => rememberPush(this.hq, sha));
             if (!p.ok) this.emit(it, 'push.failed', `Undid #${item.id} locally, but pushing failed: ${line(p.stderr, 200)}`, 'notable');
           }
         }).catch(err => this.boxProblem(item, 'undoing the merge', err)).finally(() => this.undoing.delete(item.id));
