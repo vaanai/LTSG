@@ -13,6 +13,7 @@ import { Login } from './pages/Login';
 import { ProjectDetail, Projects } from './pages/Projects';
 import { Runs } from './pages/Runs';
 import { Settings } from './pages/Settings';
+import { Since } from './pages/Since';
 import { Team } from './pages/Team';
 
 export function App() {
@@ -23,6 +24,7 @@ export function App() {
         <Route element={<Shell />}>
           <Route index element={<Home />} />
           <Route path="deck" element={<Deck />} />
+          <Route path="since" element={<Since />} />
           <Route path="items/:id" element={<ItemPage />} />
           <Route path="launch" element={<Launch />} />
           <Route path="projects" element={<Projects />} />

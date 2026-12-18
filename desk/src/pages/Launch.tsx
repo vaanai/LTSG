@@ -1,9 +1,10 @@
 // Launch: start a teammate directly with every setting chosen. Nothing hidden
-// behind "auto": what you see in "Will run as" is what the box pins.
+// behind "auto": what you see in "Will run as" is what the box pins. The last
+// teammate/model/effort used on each project comes back next time.
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { api, errorText } from '../api/client';
-import { EFFORTS, type TeammateConfig } from '../api/types';
+import { EFFORTS, type Project, type TeammateConfig } from '../api/types';
 import { ErrorLine, Loading } from '../components/bits';
 import { useLive } from '../live/store';
 import { useUi } from '../lib/ui';
@@ -18,6 +19,7 @@ export function Launch() {
     const t = settings?.settings.teammates ?? [];
     return [...t].sort((a, b) => Number(b.enabled) - Number(a.enabled));
   }, [settings]);
+  const [fromMemory, setFromMemory] = useState(false);
 
   const [project, setProject] = useState(params.get('project') ?? '');
   const [teammateId, setTeammateId] = useState('');
@@ -35,10 +37,22 @@ export function Launch() {
   useEffect(() => {
     if (!project && projects.length) setProject(projects[0].id);
   }, [projects, project]);
+  // Each project remembers who ran last, on what model and effort.
   useEffect(() => {
-    if (!teammateId && teammates.length) pickTeammate(teammates[0]);
+    if (!teammates.length) return;
+    const mem = project ? recall(project) : null;
+    const t = mem && teammates.find(x => x.id === mem.teammate);
+    if (mem && t) {
+      setTeammateId(t.id);
+      setModel(t.models.includes(mem.model) ? mem.model : (t.default_model || t.models[0] || ''));
+      setEffort(mem.effort || t.default_effort || 'high');
+      setFromMemory(true);
+      return;
+    }
+    setFromMemory(false);
+    if (!teammateId) pickTeammate(teammates.find(x => x.enabled) ?? teammates[0]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [teammates]);
+  }, [teammates, project]);
 
   const teammate = teammates.find(t => t.id === teammateId);
 
@@ -46,12 +60,21 @@ export function Launch() {
     setTeammateId(t.id);
     setModel(t.default_model || t.models[0] || '');
     setEffort(t.default_effort || 'high');
+    setFromMemory(false);
   }
 
   if (!settings) return <Loading what="Reading the team" />;
-  if (!teammates.length) return <ErrorLine error="No teammates in settings." />;
+  if (!teammates.length) {
+    return (
+      <div className="launch">
+        <h1>Launch</h1>
+        <p className="muted">There's no one on the team yet. Teammates are set up in the box's settings file; <Link to="/settings">Settings</Link> shows what's there.</p>
+      </div>
+    );
+  }
 
-  const projectName = projects.find(p => p.id === project)?.name ?? project;
+  const projectObj = projects.find(p => p.id === project);
+  const projectName = projectObj?.name ?? project;
   const ready = project && teammateId && model && effort && title.trim();
 
   const start = async () => {
@@ -66,6 +89,7 @@ export function Launch() {
         review: review || undefined,
         kind,
       });
+      remember(project, { teammate: teammateId, model, effort });
       toast(`Started #${item.id}`, 'good');
       navigate(`/items/${item.id}`);
     } catch (err) {
@@ -167,7 +191,10 @@ export function Launch() {
           {attempts > 1 && <> · best of {attempts}</>}
           {review && <> · with review</>}
           {' '}<span className="muted">on {projectName || '—'} ({kind})</span>
+          {fromMemory && <span className="muted small"> · last used on {projectName}</span>}
         </div>
+
+        {teammate && <ContextNote teammate={teammate} project={projectObj} review={review} />}
 
         {error && <ErrorLine error={error} />}
         <div className="row">
@@ -176,4 +203,54 @@ export function Launch() {
       </form>
     </div>
   );
+}
+
+// What isn't a knob here and why: the rest comes from the teammate's settings
+// on the box and the project's checks. Plain words, folded away by default.
+function ContextNote({ teammate: t, project, review }: { teammate: TeammateConfig; project?: Project; review: boolean }) {
+  const flags = [...(t.permission_args ?? []), ...(t.args ?? [])];
+  return (
+    <details className="context-note">
+      <summary>Context <span className="muted small">what else this run gets</span></summary>
+      <ul className="small">
+        <li>
+          <b>Model and effort are pinned</b> as shown above, so an unattended run can't quietly fall back to a weaker default.
+          Every run reports what actually loaded; anything weaker shows red on the item.
+        </li>
+        <li>
+          <b>Context window, tools and permissions</b> come from {t.name}'s setup on the box
+          {flags.length > 0
+            ? <>: <code>{flags.join(' ')}</code>.</>
+            : <>: its normal defaults.</>}
+          {t.adapter === 'pull' && <> {t.name} picks work up when it checks in, rather than starting right away.</>}
+        </li>
+        <li>
+          <b>Project context:</b> the brief, the team's notes and recent lessons for {project?.name ?? 'the project'} go in with your words; point at files rather than pasting them.
+        </li>
+        <li>
+          <b>Checks</b> run before anything merges
+          {project && project.checks.length > 0 ? <>: <code>{project.checks.join(' · ')}</code>.</> : <> (this project has none set; add them on its page).</>}
+        </li>
+        <li>
+          <b>Review:</b> {review
+            ? 'forced on for this run.'
+            : 'the teammate decides; work touching money or text from outside always gets one.'}
+        </li>
+      </ul>
+    </details>
+  );
+}
+
+interface LaunchMemory { teammate: string; model: string; effort: string }
+const MEM_KEY = (project: string) => `ltsg.launch.${project}`;
+
+function recall(project: string): LaunchMemory | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(MEM_KEY(project)) ?? 'null');
+    return v && typeof v.teammate === 'string' && typeof v.model === 'string' ? v : null;
+  } catch { return null; }
+}
+
+function remember(project: string, m: LaunchMemory): void {
+  try { localStorage.setItem(MEM_KEY(project), JSON.stringify(m)); } catch { /* private mode: fine */ }
 }

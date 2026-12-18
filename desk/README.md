@@ -2,7 +2,8 @@
 
 The owner's web app for the HQ box: what needs you, what's moving, what's stuck;
 the command bar; the deck of decisions; item review; launch; projects; team;
-runs; settings. Vite + React + TypeScript, hand-written CSS, no UI kit.
+runs; settings; since you left. Vite + React + TypeScript, hand-written CSS, no
+UI kit.
 
 The box serves the built desk from `desk/dist` (with an SPA fallback, so
 `/items/42` links from Grok Bot open straight onto the item).
@@ -29,8 +30,15 @@ projects (hq, pm, quiet), items in every state, open decisions of every risk
 type, runs with "ran as" (one with red warnings), a handoff, a diff, and an SSE
 stream that prints progress every few seconds. Asking in the command bar files
 an item that gets a plan card a few seconds later; launched runs come back for
-review after ~40 s. `MOCK_TOKEN=secret npm --prefix desk run mock` turns on the
-login screen. Once built, the mock also serves `desk/dist`, so
+review after ~40 s. Every few ticks it also makes up news of the kinds the real
+engine sends (a reviewer with concerns, a follow-up, a long wait, a new card, a
+ran-as warning, a failed push, a teammate gone quiet), so the toasts have
+something to show. Item #58 rests on a Claude usage limit; #59 has a 65-file diff.
+
+- `MOCK_TOKEN=secret` turns on the login screen.
+- `MOCK_EMPTY=1` is a first-run box: no projects, only Duet on (the welcome and the teammate hint).
+- `MOCK_NEWS_TICKS=0` turns the made-up news off; `MOCK_TICK_MS=500` speeds everything up.
+ Once built, the mock also serves `desk/dist`, so
 `npm --prefix desk run build && npm --prefix desk run mock` → http://127.0.0.1:7420.
 
 ## Build
@@ -45,15 +53,41 @@ npm --prefix desk run preview   # serve the build on :4173 (proxies the API too)
 - `src/api/types.ts`: shapes copied by hand from `server/src/types.ts`,
   `server/src/engine/contract.ts` and `server/src/config.ts`. Keep in sync.
 - `src/api/client.ts`: the only place that calls the box. A 401 sends you to `/login`.
-- `src/live/store.tsx`: one `EventSource('/api/stream')`; every event refetches the
-  board (debounced) and is handed to open pages; presence ping every 60 s while visible.
-- `src/lib/ui.tsx`: command bar, help, toasts, global keys.
-- `src/pages/*`: one file per screen.
+- `src/live/store.tsx`: one `EventSource('/api/stream')`. A progress line patches
+  the board in place (no fetch); other events refetch it, debounced with a 2 s
+  ceiling. Every event is handed to open pages, which only react to their own
+  item/project. Reconnects with backoff, and at once on `online`/tab shown;
+  presence ping every 60 s while visible.
+- `src/components/Notifier.tsx`: toasts for notable / needs-you / alarm events while
+  the desk is open (clickable to the item; alarms stay until dismissed; bursts and
+  replays fold into one line that opens `/since`; nothing for progress or your own
+  actions). Sets the tab title to `(open decisions) LTSG`.
+- `src/components/ErrorBoundary.tsx`: a page that fails to draw shows a calm line
+  with Try again; the frame stays.
+- `src/lib/ui.tsx`: command bar, help, toasts, the small confirm dialog, global keys.
+- `src/lib/rows.ts`: j/k focus through `[data-row]` rows.
+- `src/pages/*`: one file per screen (`Since.tsx` is "Since you left" in full).
+
+A run that fails with an error starting `limit:` is a usage-limit hold, shown as
+a wait (blue, "resting until the limit resets"), never as a failure.
 
 ## Keys
 
-`⌘K`/`Ctrl K` or `/` ask · `g h` home · `g d` deck · `g p` projects · `g t` team ·
-`g l` launch · `g r` runs · `g s` settings · `?` help. In the deck: `y` default,
-`1–3` pick, `n` not now, `j`/`k` move, `x` select, `shift-y` approve selection,
-`o`/`enter` open the item. Keys never fire while typing. On the phone, swipe a
-deck card right for its default, left for not now.
+Everywhere: `⌘K`/`Ctrl K` or `/` ask · `g h` home · `g d` deck · `g b` since you
+left · `g p` projects · `g t` team · `g l` launch · `g r` runs · `g s` settings ·
+`.` pause everything / resume (a toast can take it back) · `?` help.
+
+Home: `j`/`k` move through the rows · `space` peeks (last handoff, live progress,
+a reply that steers whoever has it) · `o`/`enter` opens · `y` or `1–3` answers a
+focused card.
+
+Item: `w` take the wheel (opens the session, or copies the resume command) ·
+`u` undo a merge (asks first) · `r` reply or steer.
+
+Deck: `y` default, `1–3` pick, `n` not now, `j`/`k` move, `x` select,
+`shift-y` approve selection, `o`/`enter` open the item.
+
+Keys never fire while typing. On the phone, swipe a deck card right for its
+default, left for not now; the command bar takes the whole screen.
+
+Launch remembers the last teammate, model and effort per project (localStorage).

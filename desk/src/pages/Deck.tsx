@@ -14,7 +14,7 @@ import { useUi } from '../lib/ui';
 
 export function Deck() {
   const { board, boardError, refreshBoard, setBoard, projects } = useLive();
-  const { toast, commandOpen } = useUi();
+  const { toast, modalOpen } = useUi();
   const answer = useAnswer();
   const navigate = useNavigate();
   const [deferred, setDeferred] = useState<number[]>([]);
@@ -101,7 +101,7 @@ export function Deck() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTyping(e) || hasModifier(e) || commandOpen || e.defaultPrevented) return;
+      if (isTyping(e) || hasModifier(e) || modalOpen || e.defaultPrevented) return;
       if (confirm) {
         if (e.key === 'Escape') setConfirm(null);
         return;
@@ -124,7 +124,7 @@ export function Deck() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [batch, pick, notNow, move, toggleSelect, current, confirm, commandOpen, navigate]);
+  }, [batch, pick, notNow, move, toggleSelect, current, confirm, modalOpen, navigate]);
 
   if (!board) return boardError ? <ErrorLine error={boardError} retry={refreshBoard} /> : <Loading what="Reading the deck" />;
   const projectName = (id: string | null) => projects.find(p => p.id === id)?.name ?? id ?? undefined;

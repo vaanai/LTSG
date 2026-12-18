@@ -106,3 +106,18 @@ export function pct(n: number | null | undefined): string {
 export function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
+
+// A Claude (or other vendor) usage-limit hold. The box fails the run with an
+// error starting "limit:" and the item waits ("Claude limit (resets 3:40 PM)").
+// It's a wait, not a failure: nothing is wrong and it picks up by itself.
+export function isLimitError(err: string | null | undefined): boolean {
+  return !!err && /^\s*limit:/i.test(err);
+}
+
+export function limitText(err: string | null | undefined): string {
+  return (err ?? '').replace(/^\s*limit:\s*/i, '').trim();
+}
+
+export function isLimitWait(waitingOn: string | null | undefined): boolean {
+  return !!waitingOn && /\blimit\b/i.test(waitingOn);
+}

@@ -7,6 +7,7 @@ import type { RecordRow, TeamView } from '../api/types';
 import { Empty, ErrorLine, Loading, Section } from '../components/bits';
 import { useEvents } from '../live/store';
 import { useDebounced } from '../lib/debounce';
+import { isProgress } from '../lib/events';
 import { ago, money, pct } from '../lib/format';
 
 export function Team() {
@@ -15,7 +16,7 @@ export function Team() {
   const load = () => api.team().then(t => { setTeam(t); setError(null); }, err => setError(errorText(err)));
   useEffect(() => { load(); }, []);
   const reload = useDebounced(load, 800);
-  useEvents(ev => { if (ev.type.startsWith('run.') || ev.type.startsWith('item.')) reload(); });
+  useEvents(ev => { if (!isProgress(ev) && (ev.type.startsWith('run.') || ev.type.startsWith('item.'))) reload(); });
 
   if (error && !team) return <ErrorLine error={error} retry={load} />;
   if (!team) return <Loading what="Reading the team" />;

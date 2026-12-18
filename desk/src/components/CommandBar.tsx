@@ -8,6 +8,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { ControlAction, ItemDetail } from '../api/types';
 import { useEvents, useLive } from '../live/store';
+import { isProgress, progressLine } from '../lib/events';
 import { useUi } from '../lib/ui';
 import { StatePill, WhoTag } from './bits';
 import { DecisionCard } from './DecisionCard';
@@ -22,6 +23,7 @@ const QUICK: Quick[] = [
   { re: /^(since i left|since|what happened|catch me up)\??\.?$/i, label: 'Since I left', run: 'since' },
   { re: /^(deck|decisions|open deck)$/i, label: 'Open the deck', run: 'go', to: '/deck' },
   { re: /^(launch|new run)$/i, label: 'Open Launch', run: 'go', to: '/launch' },
+  { re: /^(new project|add project|add a project)$/i, label: 'Add a project', run: 'go', to: '/projects?new=1' },
 ];
 
 const HINTS = ['pause everything', 'resume', 'quiet', 'normal', 'since I left'];
@@ -50,7 +52,15 @@ export function CommandBar() {
     try { setDetail(await api.item(id)); } catch { /* keep the last one */ }
   }, []);
 
-  useEvents(ev => { if (followId && ev.item_id === followId) loadDetail(followId); });
+  // Follow the new item: a progress line just updates the line; anything else refetches.
+  useEvents(ev => {
+    if (!followId || ev.item_id !== followId) return;
+    if (isProgress(ev)) {
+      setDetail(d => (d ? { ...d, item: { ...d.item, latest_line: progressLine(ev) } } : d));
+      return;
+    }
+    loadDetail(followId);
+  });
 
   if (!commandOpen) return null;
 
@@ -62,7 +72,7 @@ export function CommandBar() {
     setError(null);
     if (quick) {
       if (quick.run === 'go' && quick.to) { navigate(quick.to); closeCommand(); setText(''); return; }
-      if (quick.run === 'since') { navigate('/?since=1'); closeCommand(); setText(''); return; }
+      if (quick.run === 'since') { navigate('/since'); closeCommand(); setText(''); return; }
       setBusy(true);
       try {
         const r = await api.control(quick.action!);
@@ -91,8 +101,12 @@ export function CommandBar() {
   const openDecision = detail?.decisions.find(d => d.status === 'open');
 
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-label="Ask the company" onMouseDown={e => { if (e.target === e.currentTarget) closeCommand(); }}>
+    <div className="overlay overlay-command" role="dialog" aria-modal="true" aria-label="Ask the company" onMouseDown={e => { if (e.target === e.currentTarget) closeCommand(); }}>
       <div className="command">
+        <div className="command-top">
+          <span className="muted small">Ask or start anything</span>
+          <button className="icon-btn push" onClick={closeCommand} aria-label="Close">×</button>
+        </div>
         <form onSubmit={e => { e.preventDefault(); submit(); }}>
           <textarea
             ref={inputRef}

@@ -7,6 +7,8 @@
 //   node dev/mock-server.mjs              # dev mode: no login needed
 //   MOCK_TOKEN=secret node dev/mock-server.mjs   # login required, token "secret"
 //   PORT=7421 node dev/mock-server.mjs
+//   MOCK_EMPTY=1 node dev/mock-server.mjs      # first run: no projects, only pull teammates on
+//   MOCK_NEWS_TICKS=0 node dev/mock-server.mjs # no made-up news (notable events / alarms) for toasts
 import { createServer } from 'node:http';
 import { readFileSync, existsSync, statSync, createReadStream } from 'node:fs';
 import { join, extname, resolve, dirname, sep } from 'node:path';
@@ -17,6 +19,8 @@ const DIST = resolve(HERE, '..', 'dist');
 const PORT = Number(process.env.PORT ?? 7420);
 const TOKEN = process.env.MOCK_TOKEN || null;
 const TICK_MS = Number(process.env.MOCK_TICK_MS ?? 4000);
+const EMPTY = process.env.MOCK_EMPTY === '1';
+const NEWS_TICKS = Number(process.env.MOCK_NEWS_TICKS ?? 9); // a notable event every N ticks (0 = never)
 
 // ---------------------------------------------------------------- data
 
@@ -31,15 +35,19 @@ try {
 } catch {
   settings = { owner_name: 'Vaan', timezone: 'America/Los_Angeles', teammates: [] };
 }
-// Turn a few more on so Launch has choices.
-for (const t of settings.teammates ?? []) if (['grok-cli', 'grok-cloud', 'mock'].includes(t.id)) t.enabled = true;
+// Turn a few more on so Launch has choices. A first-run box has only the pull
+// teammates (Duet) on, so Home shows its hint.
+for (const t of settings.teammates ?? []) {
+  if (EMPTY) t.enabled = t.adapter === 'pull' && t.id === 'duet';
+  else if (['grok-cli', 'grok-cloud', 'mock'].includes(t.id)) t.enabled = true;
+}
 const teammateName = id => settings.teammates.find(t => t.id === id)?.name ?? id;
 
 const clients = new Set();   // open SSE responses
 const deskRuns = new Set();  // runs started while the mock runs; these finish on their own
 const state = { paused: false, quiet: false, ownerSeenAt: minsAgo(200), lastVisitAt: minsAgo(250) };
 
-const projects = [
+const projects = EMPTY ? [] : [
   {
     id: 'hq', name: 'HQ (this tool)', repo_path: '/srv/hq/repo', remote: 'origin', default_branch: 'main',
     checks: ['npm run typecheck', 'npm test'], merge: 'owner',
@@ -176,6 +184,21 @@ index 11aa22b..33cc44d 100644
 +}
 `;
 
+function bigDiff() {
+  const out = [];
+  for (let f = 0; f < 64; f++) {
+    const path = `server/src/${['engine', 'api', 'adapters', 'store'][f % 4]}/file-${String(f).padStart(2, '0')}.ts`;
+    const n = f === 0 ? 1800 : 6 + (f % 9) * 7;
+    out.push(`diff --git a/${path} b/${path}`, 'index 1111111..2222222 100644', `--- a/${path}`, `+++ b/${path}`, `@@ -1,${n} +1,${n} @@`);
+    for (let i = 0; i < n; i++) {
+      if (i % 3 === 0) out.push(`-import { thing${i} } from './thing${i}';`, `+import { thing${i} } from './thing${i}.ts';`);
+      else out.push(` const line${i} = ${i};`);
+    }
+  }
+  out.push('diff --git a/desk/public/icon.png b/desk/public/icon.png', 'index 3333333..4444444 100644', 'Binary files a/desk/public/icon.png and b/desk/public/icon.png differ');
+  return out.join('\n') + '\n';
+}
+
 function seed() {
   const a = mkItem({
     project_id: 'pm', title: 'Earnings variant of the scorer', body: 'Try a variant of the scorer that weights earnings days less. Replay it on the frozen week.',
@@ -212,7 +235,8 @@ function seed() {
     wheel: { kind: 'url', label: 'Open the Grok Build agent', value: 'https://grok.com/build/agents/bc-77f2' },
   });
   mkNote({ project_id: 'hq', item_id: b.id, author: 'box', kind: 'check', body: '$ npm run typecheck\n✓ no errors (3.1s)\n$ npm test\n✓ 48 passed, 0 failed (6.4s)', created_at: minsAgo(135) });
-  mkNote({ project_id: 'hq', item_id: b.id, author: 'sonnet (reviewer)', kind: 'review', body: 'Not asked for by the teammate. Skimmed anyway because it touches global keys: fine. One nit: "Enter" also opens the item, which is nice.', created_at: minsAgo(130) });
+  mkNote({ project_id: 'hq', item_id: b.id, author: 'claude', kind: 'review', body: 'Reviewer: looks good. Keys never fire while typing and the deck handler checks the command bar first. "Enter" also opens the item, which is nice.', created_at: minsAgo(130) });
+  mkNote({ project_id: 'hq', item_id: b.id, author: 'owner', kind: 'owner', body: 'Keep j/k the same everywhere: deck, Home, lists. I don\'t want to relearn keys per page.', created_at: minsAgo(160) });
   mkDecision({
     item_id: b.id, project_id: 'hq', kind: 'merge', question: 'Desk: merge "Answer cards by keyboard"?',
     facts: 'Checks green (48/48). Grok 4.7 high. Unsure: whether batch skips public cards.', group_key: 'merge',
@@ -291,6 +315,15 @@ function seed() {
     ] } });
   mkDecision({ item_id: p.id, project_id: 'hq', kind: 'plan', question: 'Desk: go with the canary plan?', facts: '2 pieces · Claude Opus high + Grok 4.7 high (best of 2) · ~2h, ~$6.', options: [{ key: 'go', label: 'Go', effect: 'Both pieces start now' }, { key: 'edit', label: 'Edit plan' }, { key: 'answer', label: 'Just answer' }], default_key: 'go', risk: 'reversible', timeout_at: minsFromNow(2), created_at: minsAgo(3) });
 
+  mkNote({ project_id: 'quiet', item_id: d.id, author: 'claude', kind: 'review', body: 'Reviewer has concerns. The copy is kinder, but two things before testers see it:\n- "Back tomorrow?" is wrong for people with hourly limits; it should say when the limit actually resets.\n- The softer colours drop the contrast of the Resume button below 4.5:1 in dark mode.', created_at: minsAgo(4) });
+
+  // Resting on a Claude usage limit: a wait, not a failure.
+  const lw = mkItem({ project_id: 'pm', title: 'Nightly snapshot job', body: 'Snapshot the scorer inputs every night so the honest score can be replayed.', state: 'queued', teammate: 'claude', model: 'opus', effort: 'high', attempts: 1, branch: 'hq/58-snapshots', created_at: minsAgo(55), _waiting: 'Claude limit (resets 3:40 PM)', _latest: 'paused for the Claude usage limit' });
+  mkRun({ item_id: lw.id, project_id: 'pm', teammate: 'claude', model_requested: 'opus', effort_requested: 'high', status: 'failed', started_at: minsAgo(50), ended_at: minsAgo(31), cost_usd: 1.07, turns: 24, error: 'limit: Claude usage limit reached; resets 3:40 PM', ran_as: { model: 'claude-opus-5-5', effort: 'high', permission_mode: 'acceptEdits', tools: 23, skills: 9, warnings: [] } });
+
+  // A big change, to keep the diff viewer honest.
+  mkItem({ project_id: 'hq', title: 'Move the box to type-stripped TypeScript', body: 'Run the box with Node\'s type stripping; drop the build step.', state: 'review', teammate: 'claude', model: 'opus', effort: 'xhigh', attempts: 1, branch: 'hq/59-strip-types', created_at: minsAgo(90), _waiting: 'the merge queue', _diff: bigDiff() });
+
   mkNote({ project_id: 'hq', author: 'grok-cloud', kind: 'lesson', body: 'Check isTyping before every page-level key handler.', created_at: minsAgo(140) });
   mkNote({ project_id: 'pm', author: 'claude', kind: 'lesson', body: 'Replays on the frozen week take ~40 min at xhigh; start them first, write code while they run.', created_at: minsAgo(600) });
   mkNote({ project_id: 'quiet', author: 'claude', kind: 'lesson', body: 'Play review wants the disclosure on its own screen, not a dialog.', created_at: minsAgo(330) });
@@ -307,7 +340,7 @@ function seed() {
   seedEvent({ type: 'item.stuck', project_id: 'pm', item_id: c.id, summary: '#43 has been quiet for 52m', importance: 'notable' }, 2);
   seedEvent({ type: 'run.progress', project_id: 'pm', item_id: a.id, actor: 'claude', summary: 'Claude Code: replay 61%: scoring 2026-12-08', data: { role: 'builder' } }, 1);
 }
-seed();
+if (!EMPTY) seed();
 
 // ---------------------------------------------------------------- views
 
@@ -406,7 +439,7 @@ function since(ts) {
   const done = items.filter(i => ['done', 'undone'].includes(i.state) && Date.parse(i.updated_at) > t).map(summary);
   return {
     since: new Date(t).toISOString(),
-    lines: [
+    lines: EMPTY && !items.length ? [] : [
       `Shipped ${done.filter(i => i.merge_sha && i.state === 'done').length}: Quiet's disclosure screen merged (Claude Opus xhigh, 48/48 checks).`,
       'Duet answered "SSE vs websockets": SSE.',
       'PM\'s data-feed retry failed 4 times on Composer; it\'s on the stuck list.',
@@ -603,6 +636,64 @@ setInterval(() => {
     emit({ type: 'decision.opened', project_id: it.project_id, item_id: it.id, actor: 'box', summary: `#${it.id} ready to merge`, importance: 'needs_owner', data: { decision_id: d.id } });
   }
 }, TICK_MS).unref();
+
+// Made-up news so the desk's toasts have something to show: the event types
+// the real engine sends (notable, needs_owner, alarm), every NEWS_TICKS ticks.
+let newsTick = 0;
+let newsCards = 0;
+const NEWS = [
+  () => {
+    const it = items.find(i => i.state === 'checking') ?? items.find(i => i.state === 'running');
+    if (!it) return;
+    emit({ type: 'review.done', project_id: it.project_id, item_id: it.id, actor: 'claude', importance: 'notable', summary: `Reviewer has concerns on #${it.id}: the Resume button loses contrast in dark mode`, data: { verdict: 'concerns' } });
+  },
+  () => {
+    if (EMPTY && !projects.length) return;
+    const parent = items.find(i => i.state === 'review') ?? items[0];
+    if (!parent) return;
+    const it = mkItem({ project_id: parent.project_id, parent_id: null, title: 'Follow-up: add a test for the empty deck', body: 'Spotted while building the deck keys.', source: 'teammate', state: 'queued', teammate: 'grok-cli', model: 'composer-2.5', effort: 'medium', created_at: now(), updated_at: now(), _waiting: 'a free slot' });
+    emit({ type: 'item.created', project_id: it.project_id, item_id: it.id, actor: 'grok-cloud', importance: 'notable', summary: `New follow-up from Grok Build: ${it.title}` });
+  },
+  () => {
+    const it = items.find(i => i.state === 'queued' && /limit/i.test(i._waiting));
+    if (!it) return;
+    emit({ type: 'item.waiting_long', project_id: it.project_id, item_id: it.id, actor: 'box', importance: 'notable', summary: `#${it.id} has waited 45m on the Claude limit; it resumes when the limit resets` });
+  },
+  () => {
+    if (newsCards >= 2) return;
+    const it = items.find(i => i.state === 'done' && i.kind === 'research');
+    newsCards++;
+    const d = mkDecision({
+      item_id: it?.id ?? null, project_id: it?.project_id ?? 'hq', kind: 'question', asked_by: 'duet', created_at: now(),
+      question: newsCards === 1 ? 'Desk: keep SSE and drop the websocket spike?' : 'Quiet: ask testers about version B by email or in-app?',
+      facts: newsCards === 1 ? 'Duet found SSE covers everything the desk needs; the spike branch is 3 days old.' : 'Email reaches all 12; in-app only reaches the 7 on the latest build.',
+      options: newsCards === 1 ? [{ key: 'drop', label: 'Drop the spike' }, { key: 'keep', label: 'Keep it around' }] : [{ key: 'email', label: 'Email' }, { key: 'inapp', label: 'In-app' }],
+      default_key: newsCards === 1 ? 'drop' : null, risk: newsCards === 1 ? 'reversible' : 'public',
+      timeout_at: newsCards === 1 ? minsFromNow(30) : null,
+    });
+    emit({ type: 'decision.opened', project_id: d.project_id, item_id: d.item_id, actor: 'duet', importance: 'needs_owner', summary: d.question, data: { decision_id: d.id } });
+  },
+  () => {
+    const it = items.find(i => i.state === 'running');
+    if (!it) return;
+    emit({ type: 'run.ran_as_warning', project_id: it.project_id, item_id: it.id, actor: 'box', importance: 'notable', summary: `#${it.id} ran as something weaker than asked: effort high instead of xhigh` });
+  },
+  () => {
+    emit({ type: 'teammate.quiet', actor: 'box', importance: 'alarm', summary: 'Grok CLI has been quiet for 25 minutes on #43; the box is restarting it' , project_id: 'pm', item_id: items.find(i => i.state === 'stuck')?.id ?? null });
+  },
+  () => {
+    const it = items.find(i => i.state === 'done' && i.merge_sha);
+    if (!it) return;
+    emit({ type: 'push.failed', project_id: it.project_id, item_id: it.id, actor: 'box', importance: 'notable', summary: `Merged #${it.id} locally, but the push to origin failed (network); retrying in 5m` });
+  },
+];
+if (NEWS_TICKS > 0) {
+  setInterval(() => {
+    newsTick++;
+    if (newsTick % NEWS_TICKS !== 0) return;
+    NEWS[(newsTick / NEWS_TICKS - 1) % NEWS.length]();
+  }, TICK_MS).unref();
+}
 
 // ---------------------------------------------------------------- http
 

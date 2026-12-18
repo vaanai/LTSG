@@ -5,12 +5,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { HqEvent, ItemAction, ItemDetail, Note, Run } from '../api/types';
-import { CopyButton, Empty, ErrorLine, Loading, RiskTag, Section, StatePill, WhoTag } from '../components/bits';
+import { CopyButton, Empty, ErrorLine, Kbd, Loading, RiskTag, Section, StatePill, WhoTag } from '../components/bits';
 import { DecisionCard } from '../components/DecisionCard';
 import { DiffView } from '../components/DiffView';
-import { ItemChip } from '../components/ItemChip';
+import { ItemChip, Waiting } from '../components/ItemChip';
 import { useEvents, useLive } from '../live/store';
-import { ago, between, clock, money } from '../lib/format';
+import { isProgress, progressLine } from '../lib/events';
+import { ago, between, clock, isLimitError, limitText, money } from '../lib/format';
+import { hasModifier, isTyping } from '../lib/keys';
 import { useNow } from '../lib/useNow';
 import { useUi } from '../lib/ui';
 
@@ -41,10 +43,23 @@ export function ItemPage() {
     if (Number.isInteger(id)) load(); else setError('Not an item number');
   }, [id, load]);
 
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  // Only events about this item (or its pieces) touch the page. A progress line
+  // is added in place; anything else re-reads the item, debounced.
   const childIds = useMemo(() => new Set(detail?.children.map(c => c.id) ?? []), [detail]);
   useEvents(ev => {
-    if (ev.item_id !== id && !(ev.item_id && childIds.has(ev.item_id))) return;
-    if (ev.item_id === id && isProgress(ev)) setLiveLines(l => [ev, ...l.filter(x => x.id !== ev.id)].slice(0, 30));
+    if (!ev.item_id || (ev.item_id !== id && !childIds.has(ev.item_id))) return;
+    if (isProgress(ev)) {
+      const line = progressLine(ev);
+      if (ev.item_id === id) setLiveLines(l => [ev, ...l.filter(x => x.id !== ev.id)].slice(0, 30));
+      setDetail(d => {
+        if (!d) return d;
+        if (ev.item_id === id) return { ...d, item: { ...d.item, latest_line: line } };
+        return { ...d, children: d.children.map(c => (c.id === ev.item_id ? { ...c, latest_line: line } : c)) };
+      });
+      return;
+    }
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(load, 300);
   });
@@ -58,8 +73,11 @@ export function ItemPage() {
   const openDecisions = detail.decisions.filter(d => d.status === 'open');
   const pastDecisions = detail.decisions.filter(d => d.status !== 'open');
   const checkNotes = detail.notes.filter(n => n.kind === 'check');
-  const reviewNotes = detail.notes.filter(n => n.kind === 'review');
-  const otherNotes = detail.notes.filter(n => !['check', 'review', 'handoff'].includes(n.kind));
+  const reviewNotes = detail.notes.filter(n => n.kind === 'review').sort((a, b) => b.id - a.id);
+  const ownerNotes = detail.notes.filter(n => n.kind === 'owner').sort((a, b) => a.id - b.id);
+  const otherNotes = detail.notes.filter(n => !['check', 'review', 'handoff', 'owner'].includes(n.kind));
+  const verdict = reviewNotes.map(n => parseReview(n.body)).find(v => v.verdict !== null);
+  const limitRun = runs[0] && isLimitError(runs[0].error) ? runs[0] : null;
   const events = [...detail.events].sort((a, b) => b.id - a.id);
   const checkEvents = events.filter(e => e.type.startsWith('check'));
   const progress = mergeLines(liveLines, events.filter(isProgress));
@@ -78,15 +96,23 @@ export function ItemPage() {
           <StatePill state={item.state} />
           <span className="muted">{item.kind}</span>
           <WhoTag who={item.teammate_name ?? item.teammate} model={item.model} effort={item.effort} warn={item.ran_as_warning} />
-          {item.waiting_on && <span className="waiting">waits on <b>{item.waiting_on}</b></span>}
+          {item.waiting_on && <Waiting on={item.waiting_on} />}
+          {verdict?.verdict === 'good' && <span className="tag tag-green" title="The reviewer's verdict">reviewer: looks good</span>}
+          {verdict?.verdict === 'concerns' && <span className="tag tag-amber" title="The reviewer's verdict">reviewer: concerns</span>}
           {item.risks.map(r => <RiskTag key={r} risk={r} />)}
           {item.outside_text === 1 && <span className="tag" title="Built from text that came from outside (email, web, reviews)">outside text</span>}
           {item.branch && <span className="mono small muted">{item.branch}</span>}
           <span className="muted push">{item.attempts} {item.attempts === 1 ? 'run' : 'runs'} · {ago(item.created_at, now)} old</span>
           <Priority id={item.id} priority={item.priority} onDone={load} />
-          {wheels.length > 0 && <a className="btn btn-small" href="#wheel">Take the wheel</a>}
+          {wheels.length > 0 && <TakeWheelButton runs={runs} />}
         </div>
       </header>
+
+      {limitRun && !['done', 'cancelled', 'undone'].includes(item.state) && (
+        <div className="banner banner-limit" role="status">
+          <span><b>Resting until a usage limit resets.</b> {limitText(limitRun.error) || 'The vendor limit was reached.'} Nothing failed; the box picks it up again by itself.</span>
+        </div>
+      )}
 
       {openDecisions.length > 0 && (
         <div className="decisions item-decisions">
@@ -103,6 +129,17 @@ export function ItemPage() {
             </blockquote>
           </Section>
 
+          {ownerNotes.length > 0 && (
+            <Section title="Your words" count={ownerNotes.length}>
+              {ownerNotes.map(n => (
+                <blockquote key={n.id} className="your-words">
+                  <p>{n.body}</p>
+                  <footer className="muted small">You · {clock(n.created_at)}</footer>
+                </blockquote>
+              ))}
+            </Section>
+          )}
+
           {item.result && (
             <Section title={item.kind === 'question' || item.kind === 'research' ? 'Answer' : 'Result'}>
               <p className="result">{item.result}</p>
@@ -111,12 +148,14 @@ export function ItemPage() {
 
           {latestHandoffRun?.handoff && <HandoffView run={latestHandoffRun} />}
 
+          {reviewNotes.length > 0 && <ReviewerView notes={reviewNotes} />}
+
           {(active || progress.length > 0) && (
             <Section title="Progress" right={active ? <span className="live-tag">live</span> : undefined}>
               {item.latest_line && <p className="chip-line full">{item.latest_line}</p>}
               {progress.length > 0 ? (
                 <ol className="progress-lines">
-                  {progress.slice(0, 12).map(e => <li key={e.id}><span className="muted mono small">{clock(e.ts)}</span> {e.summary}</li>)}
+                  {progress.slice(0, 12).map(e => <li key={e.id}><span className="muted mono small">{clock(e.ts)}</span> {progressLine(e)}</li>)}
                 </ol>
               ) : !item.latest_line && <Empty>No progress lines yet.</Empty>}
             </Section>
@@ -132,12 +171,6 @@ export function ItemPage() {
                     {checkNotes.map(n => <NoteBlock key={n.id} n={n} mono />)}
                   </>
                 )}
-            </Section>
-          )}
-
-          {reviewNotes.length > 0 && (
-            <Section title="Reviewer">
-              {reviewNotes.map(n => <NoteBlock key={n.id} n={n} />)}
             </Section>
           )}
 
@@ -166,7 +199,7 @@ export function ItemPage() {
                   <li key={d.id}>
                     {d.question} → <b>{d.options.find(o => o.key === d.answer)?.label ?? d.answer ?? d.status}</b>
                     <span className="muted small"> {d.answered_via ? `via ${d.answered_via}` : ''} {clock(d.answered_at)}</span>
-                    {d.answer_note && <p className="small">“{d.answer_note}”</p>}
+                    {d.answer_note && <blockquote className="your-words your-words-inline"><p>{d.answer_note}</p></blockquote>}
                   </li>
                 ))}
               </ul>
@@ -199,10 +232,6 @@ export function ItemPage() {
       <ActionBar detail={detail} onDone={load} />
     </div>
   );
-}
-
-function isProgress(e: HqEvent): boolean {
-  return e.type.endsWith('.progress') || e.type === 'run.line' || typeof e.data?.line === 'string';
 }
 
 function mergeLines(live: HqEvent[], stored: HqEvent[]): HqEvent[] {
@@ -260,6 +289,85 @@ function HandoffView({ run }: { run: Run }) {
       )}
     </section>
   );
+}
+
+// The reviewer's note as the box writes it: "Reviewer: looks good. …" or
+// "Reviewer has concerns. …" followed by "- concern" lines. Anything else
+// (couldn't run, no verdict) is shown as a plain note.
+interface Review { verdict: 'good' | 'concerns' | null; summary: string; concerns: string[] }
+
+function parseReview(body: string): Review {
+  const lines = body.split('\n');
+  const head = lines[0] ?? '';
+  const concerns = lines.slice(1).filter(l => /^\s*[-*•]\s+/.test(l)).map(l => l.replace(/^\s*[-*•]\s+/, ''));
+  const rest = lines.slice(1).filter(l => l.trim() && !/^\s*[-*•]\s+/.test(l)).join(' ');
+  let m = head.match(/^Reviewer:\s*looks good\.?\s*(.*)$/i);
+  if (m) return { verdict: 'good', summary: [m[1], rest].filter(Boolean).join(' '), concerns };
+  m = head.match(/^Reviewer has concerns\.?\s*(.*)$/i);
+  if (m) return { verdict: 'concerns', summary: [m[1], rest].filter(Boolean).join(' '), concerns };
+  return { verdict: null, summary: body, concerns: [] };
+}
+
+function ReviewerView({ notes }: { notes: Note[] }) {
+  const [latest, ...older] = notes;
+  const r = parseReview(latest.body);
+  return (
+    <section className={`section reviewer reviewer-${r.verdict ?? 'none'}`} aria-label="Reviewer">
+      <header className="section-head">
+        <h2>Reviewer</h2>
+        <span className="muted small">{latest.author} · {clock(latest.created_at)}</span>
+      </header>
+      {r.verdict ? (
+        <>
+          <p className="verdict">
+            <span className={`verdict-mark verdict-${r.verdict}`}>{r.verdict === 'good' ? '✓ Looks good' : '△ Has concerns'}</span>
+            {r.summary && <span> {r.summary}</span>}
+          </p>
+          {r.concerns.length > 0 && <ul className="concerns">{r.concerns.map((c, i) => <li key={i}>{c}</li>)}</ul>}
+        </>
+      ) : <p className="note-body muted">{latest.body}</p>}
+      {older.length > 0 && (
+        <details className="older-reviews">
+          <summary className="small muted">{older.length} earlier {older.length === 1 ? 'review' : 'reviews'}</summary>
+          {older.map(n => <NoteBlock key={n.id} n={n} />)}
+        </details>
+      )}
+    </section>
+  );
+}
+
+// Take the wheel: open the live session, or copy the command that resumes it.
+function useTakeWheel(runs: Run[]): () => void {
+  const { toast } = useUi();
+  return useCallback(() => {
+    const run = [...runs].sort((a, b) => b.id - a.id).find(r => r.wheel);
+    if (!run?.wheel) { toast('No live session to take over yet. It shows up once a teammate starts.', 'info'); return; }
+    const w = run.wheel;
+    if (w.kind === 'url') {
+      window.open(w.value, '_blank', 'noopener,noreferrer');
+      toast(`Opened: ${w.label}`, 'good');
+      return;
+    }
+    copyText(w.value).then(
+      () => toast(`Copied. Paste it in a terminal: ${w.label.toLowerCase()}`, 'good'),
+      () => toast('Couldn’t copy; the command is in “Take the wheel” below.', 'info'),
+    );
+    document.getElementById('wheel')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  }, [runs, toast]);
+}
+
+async function copyText(text: string): Promise<void> {
+  try { await navigator.clipboard.writeText(text); return; } catch { /* fall back */ }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  try { if (!document.execCommand('copy')) throw new Error('copy refused'); } finally { ta.remove(); }
+}
+
+function TakeWheelButton({ runs }: { runs: Run[] }) {
+  const take = useTakeWheel(runs);
+  return <button className="btn btn-small" onClick={take} title="Take the wheel (w)">Take the wheel <Kbd>w</Kbd></button>;
 }
 
 function CheckLine({ ev }: { ev: HqEvent }) {
@@ -365,14 +473,17 @@ function RunCard({ run, now }: { run: Run; now: number }) {
   const ra = run.ran_as;
   const warnings = ra?.warnings ?? [];
   const running = run.status === 'running' || run.status === 'starting';
+  const limited = isLimitError(run.error);
   const modelMismatch = ra?.model && run.model_requested && !ra.model.toLowerCase().includes(run.model_requested.toLowerCase());
   return (
-    <article className={`run run-${run.status}`}>
+    <article className={`run ${limited ? 'run-limit' : `run-${run.status}`}`}>
       <div className="row">
         <b>#{run.id}</b>
         <span className="tag">{run.role}</span>
         <span>{run.teammate}</span>
-        <span className={`status status-${run.status}`}>{run.status}</span>
+        {limited
+          ? <span className="status status-limit">waiting on a limit</span>
+          : <span className={`status status-${run.status}`}>{run.status}</span>}
         <span className="muted small push">
           {money(run.cost_usd)} · {run.turns ?? '—'} turns · {running ? `${between(run.started_at, null)} so far` : between(run.started_at, run.ended_at)}
           {running && run.last_output_at && <> · last output {ago(run.last_output_at, now)} ago</>}
@@ -398,11 +509,13 @@ function RunCard({ run, now }: { run: Run; now: number }) {
       {warnings.length > 0 && (
         <ul className="warnings" role="alert">{warnings.map((w, i) => <li key={i}>⚠ {w}</li>)}</ul>
       )}
-      {STATUS_HELP[run.status] && <p className={`status-help status-${run.status}`}>{STATUS_HELP[run.status]}</p>}
+      {limited
+        ? <p className="status-help status-limit-help">Paused for a usage limit: {limitText(run.error) || 'the vendor limit was reached'}. That's a wait, not a failure; the box picks it up again when the limit resets.</p>
+        : STATUS_HELP[run.status] && <p className={`status-help status-${run.status}`}>{STATUS_HELP[run.status]}</p>}
       {run.denials.length > 0 && (
         <div className="denials"><b>Refused steps:</b><ul>{run.denials.map((d, i) => <li key={i} className="mono small">{d}</li>)}</ul></div>
       )}
-      {run.error && <p className="error-line">{run.error}</p>}
+      {run.error && !limited && <p className="error-line">{run.error}</p>}
       {run.result_text && !run.handoff && <p className="small">{run.result_text.slice(0, 600)}</p>}
       <LogViewer runId={run.id} live={running} />
     </article>
@@ -470,20 +583,23 @@ function WheelView({ run }: { run: Run }) {
 
 function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void }) {
   const { item } = detail;
-  const { toast } = useUi();
+  const { toast, confirm, modalOpen } = useUi();
   const { refreshBoard } = useLive();
   const [compose, setCompose] = useState<'changes' | 'reply' | null>(null);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const takeWheel = useTakeWheel(detail.runs);
 
   const s = item.state;
   const reviewable = ['review', 'waiting_owner', 'unverified', 'checking'].includes(s) && !!item.branch;
   const running = ['running', 'checking', 'planning'].includes(s);
   const ended = ['failed', 'stuck', 'unverified', 'cancelled', 'undone'].includes(s);
   const finished = ['done', 'cancelled', 'undone'].includes(s);
+  const undoable = s === 'done' && !!item.merge_sha;
+  const hasWheel = detail.runs.some(r => r.wheel);
 
-  const act = async (action: ItemAction, text?: string, confirmText?: string) => {
-    if (confirmText && !window.confirm(confirmText)) return;
+  const act = useCallback(async (action: ItemAction, text?: string, ask?: { title: string; body?: string; ok: string; danger?: boolean }) => {
+    if (ask && !(await confirm(ask))) return;
     setBusy(true);
     try {
       await api.itemAction(item.id, action, text);
@@ -497,7 +613,24 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
     } finally {
       setBusy(false);
     }
-  };
+  }, [confirm, item.id, onDone, refreshBoard, toast]);
+
+  const undo = useCallback(() => {
+    if (!undoable) { toast(`Nothing merged to undo on #${item.id}.`, 'info'); return; }
+    void act('undo', undefined, { title: `Undo #${item.id}?`, body: 'The box opens and merges a revert, then tells you. You can redo it later.', ok: 'Undo it' });
+  }, [act, item.id, toast, undoable]);
+
+  // w take the wheel · u undo · r reply/steer
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalOpen || busy || isTyping(e) || hasModifier(e) || e.defaultPrevented) return;
+      if (e.key === 'w') { e.preventDefault(); takeWheel(); return; }
+      if (e.key === 'u') { e.preventDefault(); undo(); return; }
+      if (e.key === 'r') { e.preventDefault(); setCompose('reply'); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [modalOpen, busy, takeWheel, undo]);
 
   return (
     <div className="action-bar" role="toolbar" aria-label="Item actions">
@@ -512,11 +645,11 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
             aria-label={compose === 'changes' ? 'Changes wanted' : 'Reply'}
             onKeyDown={e => {
               if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && note.trim()) { e.preventDefault(); act(compose, note.trim()); }
-              if (e.key === 'Escape') setCompose(null);
+              if (e.key === 'Escape') { e.stopPropagation(); setCompose(null); }
             }}
           />
           <div className="row">
-            <span className="muted small">⌘↵ to send</span>
+            <span className="muted small hide-narrow">⌘↵ to send</span>
             <button type="button" className="btn btn-quiet push" onClick={() => setCompose(null)}>Cancel</button>
             <button className="btn btn-primary" disabled={busy || !note.trim()}>{compose === 'changes' ? 'Send back' : 'Send'}</button>
           </div>
@@ -525,13 +658,12 @@ function ActionBar({ detail, onDone }: { detail: ItemDetail; onDone: () => void 
       <div className="action-buttons">
         {reviewable && <button className="btn btn-primary" disabled={busy} onClick={() => act('merge')}>Merge</button>}
         {reviewable && <button className="btn" disabled={busy} onClick={() => setCompose('changes')}>Ask for changes</button>}
-        <button className="btn" disabled={busy} onClick={() => setCompose('reply')}>{running ? 'Steer' : 'Reply'}</button>
-        {(ended || s === 'failed') && <button className="btn" disabled={busy} onClick={() => act('retry')}>Retry</button>}
-        {s === 'done' && item.merge_sha && (
-          <button className="btn" disabled={busy} onClick={() => act('undo', undefined, `Undo #${item.id}? The box opens and merges a revert.`)}>Undo</button>
-        )}
-        {running && <button className="btn" disabled={busy} onClick={() => act('stop', undefined, `Stop the run on #${item.id}? You can retry after.`)}>Stop</button>}
-        {!finished && <button className="btn btn-quiet push" disabled={busy} onClick={() => act('cancel', undefined, `Cancel #${item.id}?`)}>Cancel item</button>}
+        <button className="btn" disabled={busy} onClick={() => setCompose('reply')} title="r">{running ? 'Steer' : 'Reply'}</button>
+        {hasWheel && <button className="btn" disabled={busy} onClick={takeWheel} title="w">Take the wheel</button>}
+        {ended && <button className="btn" disabled={busy} onClick={() => act('retry')}>Retry</button>}
+        {undoable && <button className="btn" disabled={busy} onClick={undo} title="u">Undo</button>}
+        {running && <button className="btn" disabled={busy} onClick={() => act('stop', undefined, { title: `Stop the run on #${item.id}?`, body: 'You can retry after.', ok: 'Stop it' })}>Stop</button>}
+        {!finished && <button className="btn btn-quiet push" disabled={busy} onClick={() => act('cancel', undefined, { title: `Cancel #${item.id}?`, body: 'Any run on it stops and its cards close.', ok: 'Cancel item', danger: true })}>Cancel item</button>}
       </div>
     </div>
   );

@@ -60,7 +60,7 @@ export function Settings() {
       <Section title="Teammates">
         <div className="table-wrap">
           <table className="table">
-            <thead><tr><th scope="col">Who</th><th scope="col">On</th><th scope="col">Adapter</th><th scope="col">Models</th><th scope="col">Default</th><th scope="col">Parallel</th></tr></thead>
+            <thead><tr><th scope="col">Who</th><th scope="col">On</th><th scope="col">Adapter</th><th scope="col">Models</th><th scope="col">Default</th><th scope="col">Parallel</th><th scope="col">Flags</th></tr></thead>
             <tbody>
               {teammates.map(t => (
                 <tr key={t.id}>
@@ -70,6 +70,7 @@ export function Settings() {
                   <td>{t.models.join(', ')}</td>
                   <td>{t.default_model} · {t.default_effort}</td>
                   <td>{t.max_parallel}</td>
+                  <td className="mono small">{[...(t.permission_args ?? []), ...(t.args ?? [])].join(' ') || <span className="muted">defaults</span>}</td>
                 </tr>
               ))}
             </tbody>

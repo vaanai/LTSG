@@ -1,27 +1,48 @@
 // Home: the company by state. What needs you comes first and biggest; then
 // what's moving (a lane per project), stuck, waiting, done today; meters and
-// the four numbers sit small at the bottom.
-import { useEffect, useMemo, useState } from 'react';
+// the four numbers sit small at the bottom. Rows take j/k, space peeks.
+// With no projects yet, a calm welcome with the New project form instead.
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { Board, Decision, ItemSummary, SinceView } from '../api/types';
-import { Empty, ErrorLine, Loading, Section } from '../components/bits';
+import { Empty, ErrorLine, Kbd, Loading, Section } from '../components/bits';
 import { DecisionCard, kindLabel, shorten } from '../components/DecisionCard';
 import { ItemChip } from '../components/ItemChip';
+import { Logo } from '../components/Logo';
 import { useLive } from '../live/store';
 import { ago, dur, money, pct, plural } from '../lib/format';
+import { CMD_K } from '../lib/keys';
+import { useRowKeys } from '../lib/rows';
 import { useNow } from '../lib/useNow';
 import { useUi } from '../lib/ui';
+import { NewProject } from './Projects';
 
 export function Home() {
-  const { board, boardError, refreshBoard, projects } = useLive();
+  const { board, boardError, refreshBoard, projects, projectsLoaded } = useLive();
+  const { modalOpen } = useUi();
   const now = useNow();
+  const rootRef = useRef<HTMLDivElement>(null);
+  useRowKeys(rootRef, modalOpen);
   if (!board) return boardError ? <ErrorLine error={boardError} retry={refreshBoard} /> : <Loading what="Reading the board" />;
   const projectName = (id: string | null) => projects.find(p => p.id === id)?.name ?? id ?? undefined;
+  const firstRun = projectsLoaded && projects.length === 0;
+
+  if (firstRun) {
+    return (
+      <div className="home" ref={rootRef} data-rows>
+        <ControlBanner board={board} />
+        <TeamHint />
+        <Welcome />
+        {board.needs_you.length > 0 && <NeedsYou decisions={board.needs_you} projectName={projectName} />}
+      </div>
+    );
+  }
 
   return (
-    <div className="home">
+    <div className="home" ref={rootRef} data-rows>
       <ControlBanner board={board} />
+      <TeamHint />
       <SinceBanner />
       {boardError && <ErrorLine error={`Board may be out of date: ${boardError}`} retry={refreshBoard} />}
       <div className="home-grid">
@@ -44,6 +65,53 @@ export function Home() {
           <Meters board={board} />
         </aside>
       </div>
+    </div>
+  );
+}
+
+// First run: what this is and what to do, in three lines, with the form right here.
+function Welcome() {
+  const { openCommand } = useUi();
+  const [done, setDone] = useState(false);
+  return (
+    <section className="welcome" aria-labelledby="welcome-h">
+      <div className="welcome-mark"><Logo size={44} /></div>
+      <h1 id="welcome-h">Welcome to your company.</h1>
+      <ol className="welcome-steps">
+        <li><b>Add a project:</b> a name, where its repo lives on the box, and what you want from it, in your own words.</li>
+        <li><b>Or just say it:</b> press <Kbd>{CMD_K}</Kbd> and type “new project: voice notes to a weekly plan”. The planner sets it up.</li>
+        <li><b>Then talk to the team.</b> Anything you type becomes planned work; only real decisions come back to you, here.</li>
+      </ol>
+      {!done && <NewProject onDone={() => setDone(true)} intro={false} />}
+      <p className="row">
+        <button className="btn btn-quiet" onClick={() => openCommand('new project: ')}>Say it instead</button>
+        <Link className="btn btn-quiet" to="/settings">See how the box is set up</Link>
+      </p>
+    </section>
+  );
+}
+
+// Only pull teammates (Duet, Muse) are on: nothing starts by itself. Say so once, calmly.
+function TeamHint() {
+  const { settings } = useLive();
+  const [hidden, setHidden] = useState(() => sessionStorage.getItem('ltsg.teamhint') === '1');
+  if (!settings || hidden) return null;
+  const team = settings.settings.teammates ?? [];
+  const pushers = team.filter(t => t.enabled && t.adapter !== 'pull');
+  if (pushers.length > 0) return null;
+  const pulls = team.filter(t => t.enabled && t.adapter === 'pull').map(t => t.name);
+  return (
+    <div className="banner banner-hint" role="status">
+      <span>
+        {pulls.length
+          ? <>Only {pulls.join(' and ')} {pulls.length === 1 ? 'is' : 'are'} on, and {pulls.length === 1 ? 'it picks' : 'they pick'} up work when {pulls.length === 1 ? 'it checks' : 'they check'} in. </>
+          : <>No teammates are on yet. </>}
+        Turn on Claude Code or Grok in the box's settings so work starts by itself.
+      </span>
+      <span className="push row">
+        <Link className="btn btn-small" to="/settings">Settings</Link>
+        <button className="icon-btn" aria-label="Hide for now" onClick={() => { sessionStorage.setItem('ltsg.teamhint', '1'); setHidden(true); }}>×</button>
+      </span>
     </div>
   );
 }
@@ -96,13 +164,14 @@ function SinceBanner() {
     <section className="since" aria-label="Since you left">
       <div className="row">
         <h2>Since you left <span className="muted small">{ago(view.since)} ago</span></h2>
-        <button className="btn btn-small push" onClick={close}>Got it</button>
+        <Link className="btn btn-small btn-quiet push" to="/since">Everything</Link>
+        <button className="btn btn-small" onClick={close}>Got it</button>
       </div>
       {view.lines.length === 0 ? <p className="muted">Nothing new. The team kept quiet.</p> : (
         <ul>{view.lines.map((l, i) => <li key={i}>{l}</li>)}</ul>
       )}
       {view.alarms.length > 0 && (
-        <ul className="alarms">{view.alarms.map(a => <li key={a.id}><b>Alarm:</b> {a.summary} <span className="muted">{ago(a.ts)}</span></li>)}</ul>
+        <ul className="alarms">{view.alarms.map(a => <li key={a.id}><b>Alarm:</b> {a.summary} <span className="muted">{ago(a.ts)} ago</span></li>)}</ul>
       )}
       {view.done.length > 0 && (
         <p className="small">
@@ -157,7 +226,7 @@ function NeedsYou({ decisions, projectName }: { decisions: Decision[]; projectNa
       {decisions.length === 0 ? <Empty>Nothing needs you. The team is on it.</Empty> : (
         <div className="decisions">
           {groups.map(g => g.decisions.length === 1
-            ? <DecisionCard key={g.key} d={g.decisions[0]} projectName={projectName(g.decisions[0].project_id)} />
+            ? <DecisionCard key={g.key} d={g.decisions[0]} projectName={projectName(g.decisions[0].project_id)} row />
             : <DecisionGroup key={g.key} g={g} projectName={projectName} />)}
         </div>
       )}
@@ -182,7 +251,11 @@ function DecisionGroup({ g, projectName }: { g: Group; projectName: (id: string 
   };
 
   return (
-    <article className="decision-group">
+    <article className="decision-group" tabIndex={0} data-row aria-label={groupTitle(g)}
+      onKeyDown={e => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); setOpen(o => !o); }
+      }}>
       <div className="row">
         <h3>{groupTitle(g)}</h3>
         <span className="muted small">{risky > 0 ? `${reversible.length} reversible · ${risky} need their own answer` : 'all reversible'}</span>
@@ -200,7 +273,7 @@ function DecisionGroup({ g, projectName }: { g: Group; projectName: (id: string 
         {reversible.length > 0 && <button className="btn btn-primary" onClick={approveAll}>Approve {reversible.length} with defaults</button>}
         <button className="btn" onClick={() => setOpen(o => !o)} aria-expanded={open}>{open ? 'Hide cards' : 'One by one'}</button>
       </div>
-      {open && <div className="decisions nested">{g.decisions.map(d => <DecisionCard key={d.id} d={d} projectName={projectName(d.project_id)} />)}</div>}
+      {open && <div className="decisions nested">{g.decisions.map(d => <DecisionCard key={d.id} d={d} projectName={projectName(d.project_id)} row />)}</div>}
     </article>
   );
 }
@@ -254,7 +327,7 @@ function DoneToday({ items, now }: { items: ItemSummary[]; now: number }) {
         <ul className="done-list">
           {items.map(i => (
             <li key={i.id}>
-              <Link to={`/items/${i.id}`}><span className="muted">#{i.id}</span> {i.title}</Link>
+              <Link to={`/items/${i.id}`} data-row><span className="muted">#{i.id}</span> {i.title}</Link>
               <span className="muted small"> {i.project_name}{i.state === 'undone' ? ' · undone' : i.merge_sha ? ' · merged' : ''} · {ago(i.updated_at, now)}</span>
               {i.result && <p className="small muted">{shorten(i.result, 140)}</p>}
             </li>
@@ -275,6 +348,7 @@ function Meters({ board }: { board: Board }) {
         <Meter label="Spend today" value={money(m.cost_today_usd)} />
         <Meter label="This week" value={money(m.cost_week_usd)} />
       </div>
+      <p className="small meters-links"><Link to="/since">Since you left →</Link> <span className="muted">· <Kbd>?</Kbd> for keys</span></p>
       <div className="numbers" aria-label="The four numbers, last 7 days">
         <span title="Median minutes from asking to a teammate starting">pickup {n.pickup_minutes_median == null ? '—' : dur(n.pickup_minutes_median * 60)}</span>
         <span title="Retries per change">retries/change {n.retries_per_change == null ? '—' : n.retries_per_change.toFixed(1)}</span>

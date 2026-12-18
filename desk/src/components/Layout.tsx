@@ -1,35 +1,62 @@
 // The frame around every screen: header with the mark, counts and the stop
 // switch; side-by-side nav on wide screens, a bottom tab bar on the phone; the
-// command bar, help overlay and toasts.
-import { useEffect, useState } from 'react';
-import { NavLink, Outlet, useLocation } from 'react-router-dom';
+// command bar, help overlay, toasts and live notifications; `.` pauses.
+import { useCallback, useEffect, useState } from 'react';
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import { useLive } from '../live/store';
 import { money } from '../lib/format';
-import { CMD_K } from '../lib/keys';
+import { CMD_K, hasModifier, isTyping } from '../lib/keys';
 import { useUi } from '../lib/ui';
 import { Kbd } from './bits';
 import { CommandBar } from './CommandBar';
+import { ErrorBoundary } from './ErrorBoundary';
 import { Logo } from './Logo';
+import { Notifier } from './Notifier';
+
+// Pause everything / resume, with a small toast that can take it back.
+export function usePauseToggle(): () => Promise<void> {
+  const { board, refreshBoard, setBoard } = useLive();
+  const { toast } = useUi();
+  const paused = board?.paused;
+  const run = useCallback(async (action: 'pause' | 'resume'): Promise<void> => {
+    setBoard(b => ({ ...b, paused: action === 'pause' }));
+    try {
+      const r = await api.control(action);
+      setBoard(b => ({ ...b, paused: r.paused }));
+      if (r.paused) toast('Everything is paused. Anything that protects money keeps running.', 'good', { label: 'Resume', run: () => { void run('resume'); } }, { key: 'pause' });
+      else toast('Resumed. Work picks up where it left off.', 'good', { label: 'Pause again', run: () => { void run('pause'); } }, { key: 'pause' });
+    } catch (err) {
+      toast(errorText(err), 'bad');
+    } finally {
+      refreshBoard();
+    }
+  }, [refreshBoard, setBoard, toast]);
+  return useCallback(() => (paused === undefined ? Promise.resolve() : run(paused ? 'resume' : 'pause')), [paused, run]);
+}
 
 export function Layout() {
-  const { board, stream, refreshBoard } = useLive();
-  const { openCommand, helpOpen, setHelpOpen, toasts, dismissToast, toast } = useUi();
+  const { board, stream } = useLive();
+  const { openCommand, helpOpen, setHelpOpen, toasts, dismissToast, modalOpen } = useUi();
   const [moreOpen, setMoreOpen] = useState(false);
   const loc = useLocation();
   const needs = board?.needs_you.length ?? 0;
+  const togglePause = usePauseToggle();
+  const onItem = loc.pathname.startsWith('/items/');
 
   // New screen, start at the top.
-  useEffect(() => { window.scrollTo(0, 0); }, [loc.pathname]);
+  useEffect(() => { window.scrollTo(0, 0); setMoreOpen(false); }, [loc.pathname]);
 
-  const togglePause = async () => {
-    if (!board) return;
-    try {
-      const r = await api.control(board.paused ? 'resume' : 'pause');
-      toast(r.paused ? 'Everything is paused. Anything that protects money keeps running.' : 'Resumed', 'good');
-      refreshBoard();
-    } catch (err) { toast(errorText(err), 'bad'); }
-  };
+  // `.` pauses everything, or resumes.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '.' || modalOpen || isTyping(e) || hasModifier(e) || e.defaultPrevented) return;
+      e.preventDefault();
+      void togglePause();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [togglePause, modalOpen]);
 
   return (
     <div className="app">
@@ -64,18 +91,20 @@ export function Layout() {
           {board && (
             <button
               className={`btn ${board.paused ? 'btn-primary' : 'btn-stop'}`}
-              onClick={togglePause}
-              title={board.paused ? 'Resume everything' : 'Pause everything (protective jobs keep running)'}
+              onClick={() => { void togglePause(); }}
+              title={board.paused ? 'Resume everything (.)' : 'Pause everything; protective jobs keep running (.)'}
             >{board.paused ? 'Resume' : 'Stop'}</button>
           )}
         </div>
       </header>
 
       <main id="main" className="main" key={loc.pathname.split('/')[1]}>
-        <Outlet />
+        <ErrorBoundary key={loc.pathname} where={loc.pathname}>
+          <Outlet />
+        </ErrorBoundary>
       </main>
 
-      <button className={`fab${loc.pathname.startsWith('/items/') ? ' fab-high' : ''}`} onClick={() => openCommand()} aria-label="Ask the company">
+      <button className={`fab${onItem ? ' fab-item' : ''}`} onClick={() => openCommand()} aria-label="Ask the company">
         <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden><path d="M12 5v14M5 12h14" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" /></svg>
       </button>
 
@@ -91,6 +120,7 @@ export function Layout() {
       {moreOpen && (
         <div className="sheet-backdrop" onClick={() => setMoreOpen(false)}>
           <div className="sheet" role="menu" onClick={e => e.stopPropagation()}>
+            <NavLink to="/since" onClick={() => setMoreOpen(false)}>Since you left</NavLink>
             <NavLink to="/team" onClick={() => setMoreOpen(false)}>Team</NavLink>
             <NavLink to="/runs" onClick={() => setMoreOpen(false)}>Runs</NavLink>
             <NavLink to="/settings" onClick={() => setMoreOpen(false)}>Settings</NavLink>
@@ -101,11 +131,15 @@ export function Layout() {
 
       <CommandBar />
       {helpOpen && <Help onClose={() => setHelpOpen(false)} />}
+      <Notifier />
 
       <div className="toasts" aria-live="polite">
         {toasts.map(t => (
-          <div key={t.id} className={`toast toast-${t.tone}`}>
-            <span>{t.text}</span>
+          <div key={t.id} className={`toast toast-${t.tone}`} role={t.tone === 'alarm' ? 'alert' : undefined}>
+            {t.tone === 'alarm' && <span className="toast-mark" aria-hidden>!</span>}
+            {t.href
+              ? <Link className="toast-text" to={t.href} onClick={() => dismissToast(t.id)}>{t.text}</Link>
+              : <span className="toast-text">{t.text}</span>}
             {t.action && <button className="btn-link" onClick={() => { t.action!.run(); dismissToast(t.id); }}>{t.action.label}</button>}
             <button className="icon-btn" aria-label="Dismiss" onClick={() => dismissToast(t.id)}>×</button>
           </div>
@@ -123,13 +157,42 @@ function TabIcon({ d }: { d: string }) {
   );
 }
 
-const KEYS: [string, string][] = [
-  [`${CMD_K}  /`, 'Ask the company (command bar)'],
-  ['g h', 'Home'], ['g d', 'Deck'], ['g p', 'Projects'], ['g t', 'Team'], ['g l', 'Launch'], ['g r', 'Runs'], ['g s', 'Settings'],
-  ['?', 'This help'],
-  ['Deck: y', 'Answer with the default'], ['Deck: 1–3', 'Pick that answer'], ['Deck: n', 'Not now (skip, stays open)'],
-  ['Deck: j / k', 'Next / previous card'], ['Deck: x', 'Select for batch'], ['Deck: shift-y', 'Approve the selection with defaults'],
-  ['Deck: o / enter', 'Open the item'],
+const KEYS: { title: string; keys: [string, string][] }[] = [
+  {
+    title: 'Everywhere',
+    keys: [
+      [`${CMD_K}  /`, 'Ask the company (command bar)'],
+      ['g h', 'Home'], ['g d', 'Deck'], ['g b', 'Since you left'], ['g p', 'Projects'], ['g t', 'Team'],
+      ['g l', 'Launch'], ['g r', 'Runs'], ['g s', 'Settings'],
+      ['.', 'Pause everything / resume'],
+      ['?', 'This help'],
+    ],
+  },
+  {
+    title: 'Home',
+    keys: [
+      ['j / k', 'Move down / up the rows'],
+      ['space', 'Peek: last handoff, progress, reply'],
+      ['o / enter', 'Open the item'],
+      ['y  1–3', 'Answer the focused card'],
+    ],
+  },
+  {
+    title: 'Item',
+    keys: [
+      ['w', 'Take the wheel (open or copy the live session)'],
+      ['u', 'Undo a merge (asks first)'],
+      ['r', 'Reply or steer'],
+    ],
+  },
+  {
+    title: 'Deck',
+    keys: [
+      ['y', 'Answer with the default'], ['1–3', 'Pick that answer'], ['n', 'Not now (skip, stays open)'],
+      ['j / k', 'Next / previous card'], ['x', 'Select for batch'], ['shift-y', 'Approve the selection with defaults'],
+      ['o / enter', 'Open the item'],
+    ],
+  },
 ];
 
 function Help({ onClose }: { onClose: () => void }) {
@@ -137,10 +200,15 @@ function Help({ onClose }: { onClose: () => void }) {
     <div className="overlay" role="dialog" aria-modal="true" aria-label="Keyboard" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="panel help">
         <div className="row"><h2>Keys</h2><button className="icon-btn push" onClick={onClose} aria-label="Close">×</button></div>
-        <dl>
-          {KEYS.map(([k, v]) => <div key={k}><dt><Kbd>{k}</Kbd></dt><dd>{v}</dd></div>)}
-        </dl>
-        <p className="muted small">Keys never fire while you're typing. On the phone: swipe a deck card right for its default, left for not now.</p>
+        {KEYS.map(g => (
+          <section key={g.title} className="help-group">
+            <h3>{g.title}</h3>
+            <dl>
+              {g.keys.map(([k, v]) => <div key={k}><dt><Kbd>{k}</Kbd></dt><dd>{v}</dd></div>)}
+            </dl>
+          </section>
+        ))}
+        <p className="muted small">Keys never fire while you're typing. On the phone: swipe a deck card right for its default, left for not now; tap a row's ▸ to peek.</p>
       </div>
     </div>
   );

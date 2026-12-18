@@ -1,13 +1,14 @@
 // One decision card: the question, one line of facts, the risk, and the answers
 // with the default marked. The owner's attention is the scarce thing, so the
 // question is always the biggest text and the default is always one tap.
-import { useCallback, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { Decision } from '../api/types';
 import { useLive } from '../live/store';
 import { ago, until } from '../lib/format';
 import { useNow } from '../lib/useNow';
+import { focusNeighbourRow } from '../lib/rows';
 import { useUi } from '../lib/ui';
 import { RiskTag } from './bits';
 
@@ -35,10 +36,12 @@ export function shorten(s: string, n: number): string {
   return s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s;
 }
 
-export function DecisionCard({ d, big = false, projectName, showItemLink = true }: {
+export function DecisionCard({ d, big = false, projectName, showItemLink = true, row = false }: {
   d: Decision; big?: boolean; projectName?: string; showItemLink?: boolean;
+  row?: boolean;  // a focusable row (Home): y answers with the default, 1–3 pick, enter opens
 }) {
   const answer = useAnswer();
+  const navigate = useNavigate();
   const now = useNow(10_000);
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState('');
@@ -50,11 +53,28 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true 
     if (!ok) setBusy(false);
   };
 
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
+    if (!row || busy || e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'y' && d.default_key) { e.preventDefault(); focusNeighbourRow(e.currentTarget); act(d.default_key); return; }
+    if (/^[1-9]$/.test(e.key)) {
+      const o = d.options[Number(e.key) - 1];
+      if (o) { e.preventDefault(); focusNeighbourRow(e.currentTarget); act(o.key); }
+      return;
+    }
+    if ((e.key === 'Enter' || e.key === 'o') && d.item_id) { e.preventDefault(); navigate(`/items/${d.item_id}`); }
+  };
+
   const def = d.options.find(o => o.key === d.default_key);
   const timer = d.timeout_at && d.risk === 'reversible' && def ? until(d.timeout_at, now) : '';
 
   return (
-    <article className={`decision${big ? ' decision-big' : ''} risk-edge-${d.risk}`} aria-label={d.question}>
+    <article
+      className={`decision${big ? ' decision-big' : ''} risk-edge-${d.risk}`}
+      aria-label={d.question}
+      tabIndex={row ? 0 : undefined}
+      data-row={row ? '' : undefined}
+      onKeyDown={row ? onKeyDown : undefined}
+    >
       <div className="decision-meta">
         <RiskTag risk={d.risk} />
         {projectName && <span className="muted">{projectName}</span>}
@@ -75,7 +95,7 @@ export function DecisionCard({ d, big = false, projectName, showItemLink = true 
               onClick={() => act(o.key)}
               title={o.effect || undefined}
             >
-              {big && <span className="opt-num" aria-hidden>{i + 1}</span>}
+              {big ? <span className="opt-num" aria-hidden>{i + 1}</span> : row && <span className="opt-num opt-num-row" aria-hidden>{i + 1}</span>}
               {o.label}
               {isDef && <span className="default-mark" aria-label="default">default</span>}
             </button>

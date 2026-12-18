@@ -1,20 +1,22 @@
 // Projects: the list with what's going on in each, and a detail page where the
 // brief, notes, checks, merge mode and pause can be changed in place.
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { ItemSummary, Project } from '../api/types';
 import { Empty, ErrorLine, Loading, Section } from '../components/bits';
 import { ItemChip } from '../components/ItemChip';
 import { useEvents, useLive } from '../live/store';
 import { useDebounced } from '../lib/debounce';
+import { isProgress, progressLine } from '../lib/events';
 import { ago } from '../lib/format';
 import { useNow } from '../lib/useNow';
 import { useUi } from '../lib/ui';
 
 export function Projects() {
-  const { projects, board } = useLive();
-  const [creating, setCreating] = useState(false);
+  const { projects, projectsLoaded, projectsError, refreshProjects, board } = useLive();
+  const [params] = useSearchParams();
+  const [creating, setCreating] = useState(params.get('new') === '1');
 
   const counts = useMemo(() => {
     const c: Record<string, { moving: number; waiting: number; stuck: number; done: number; needs: number }> = {};
@@ -37,7 +39,8 @@ export function Projects() {
         <button className="btn push" onClick={() => setCreating(c => !c)} aria-expanded={creating}>{creating ? 'Close' : 'New project'}</button>
       </div>
       {creating && <NewProject onDone={() => setCreating(false)} />}
-      {projects.length === 0 ? <Empty>No projects yet.</Empty> : (
+      {projectsError && <ErrorLine error={projectsError} retry={refreshProjects} />}
+      {!projectsLoaded ? <Loading /> : projects.length === 0 ? <Empty>No projects yet. Add one above, or say “new project: …” in the command bar.</Empty> : (
         <div className="project-list">
           {projects.map(p => {
             const n = counts[p.id];
@@ -65,7 +68,7 @@ export function Projects() {
   );
 }
 
-function NewProject({ onDone }: { onDone: () => void }) {
+export function NewProject({ onDone, intro = true }: { onDone: () => void; intro?: boolean }) {
   const { refreshProjects } = useLive();
   const { toast } = useUi();
   const navigate = useNavigate();
@@ -94,11 +97,11 @@ function NewProject({ onDone }: { onDone: () => void }) {
 
   return (
     <form className="panel new-project" onSubmit={e => { e.preventDefault(); submit(); }}>
-      <p className="muted small">Or just say “new project: …” in the command bar and let the planner set it up.</p>
+      {intro && <p className="muted small">Or just say “new project: …” in the command bar and let the planner set it up.</p>}
       <div className="field-row">
         <label className="field">
           <span>Name</span>
-          <input value={f.name} onChange={e => { const name = e.target.value; setF(x => ({ ...x, name, id: x.id && x.id !== slug(x.name) ? x.id : slug(name) })); }} required />
+          <input value={f.name} placeholder="Voice notes" onChange={e => { const name = e.target.value; setF(x => ({ ...x, name, id: x.id && x.id !== slug(x.name) ? x.id : slug(name) })); }} required />
         </label>
         <label className="field">
           <span>Short id</span>
@@ -111,7 +114,7 @@ function NewProject({ onDone }: { onDone: () => void }) {
       </label>
       <label className="field">
         <span>Brief: what you want from it, in your words</span>
-        <textarea rows={3} value={f.brief} onChange={set('brief')} />
+        <textarea rows={3} value={f.brief} onChange={set('brief')} placeholder="Turn my voice memos into a weekly plan I actually read. Small, calm, no accounts." />
       </label>
       {error && <ErrorLine error={error} />}
       <button className="btn btn-primary" disabled={busy || !f.name.trim() || !f.id.trim()}>Create</button>
@@ -125,7 +128,7 @@ function slug(s: string): string {
 
 export function ProjectDetail() {
   const { id = '' } = useParams();
-  const { projects, refreshProjects } = useLive();
+  const { projects, projectsLoaded, refreshProjects } = useLive();
   const project = projects.find(p => p.id === id);
   const [items, setItems] = useState<ItemSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -136,9 +139,17 @@ export function ProjectDetail() {
   };
   useEffect(() => { setItems(null); loadItems(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [id]);
   const reload = useDebounced(loadItems, 500);
-  useEvents(ev => { if (ev.project_id === id) reload(); });
+  useEvents(ev => {
+    if (ev.project_id !== id) return;
+    if (isProgress(ev)) {
+      // Only the latest line changed: patch it, no refetch.
+      if (ev.item_id) setItems(list => list?.map(i => (i.id === ev.item_id ? { ...i, latest_line: progressLine(ev) } : i)) ?? list);
+      return;
+    }
+    reload();
+  });
 
-  if (!project) return projects.length ? <ErrorLine error={`No project "${id}"`} /> : <Loading />;
+  if (!project) return projectsLoaded ? <ErrorLine error={`No project "${id}"`} retry={refreshProjects} /> : <Loading />;
 
   const open = (items ?? []).filter(i => !['done', 'cancelled', 'undone'].includes(i.state));
   const closed = (items ?? []).filter(i => ['done', 'cancelled', 'undone'].includes(i.state));

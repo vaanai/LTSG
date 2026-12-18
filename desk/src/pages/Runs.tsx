@@ -6,7 +6,8 @@ import type { Run } from '../api/types';
 import { Empty, ErrorLine, Loading } from '../components/bits';
 import { useEvents } from '../live/store';
 import { useDebounced } from '../lib/debounce';
-import { between, clock, money } from '../lib/format';
+import { isProgress } from '../lib/events';
+import { between, clock, isLimitError, limitText, money } from '../lib/format';
 
 const STATUSES = ['starting', 'running', 'succeeded', 'failed', 'unverified', 'cancelled', 'timeout'];
 
@@ -22,7 +23,7 @@ export function Runs() {
   const load = () => api.runs({ limit, teammate: teammate || undefined }).then(r => { setRuns(r.runs); setError(null); }, err => setError(errorText(err)));
   useEffect(() => { load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [limit, teammate]);
   const reload = useDebounced(load, 1000);
-  useEvents(ev => { if (ev.type.startsWith('run.') && !ev.type.endsWith('.progress')) reload(); });
+  useEvents(ev => { if (ev.type.startsWith('run.') && !isProgress(ev)) reload(); });
 
   const set = (k: string, v: string) => {
     const p = new URLSearchParams(params);
@@ -75,7 +76,9 @@ export function Runs() {
                     <td className={warn ? 'warn-text' : ''} title={warn ? r.ran_as!.warnings.join('\n') : undefined}>
                       {warn && '⚠ '}{r.ran_as?.model ?? r.model_requested} · {r.ran_as?.effort ?? r.effort_requested}
                     </td>
-                    <td><span className={`status status-${r.status}`}>{r.status}</span></td>
+                    <td>{isLimitError(r.error)
+                      ? <span className="status status-limit" title={limitText(r.error)}>waiting (limit)</span>
+                      : <span className={`status status-${r.status}`}>{r.status}</span>}</td>
                     <td>{money(r.cost_usd)}</td>
                     <td>{between(r.started_at, r.ended_at)}</td>
                     <td className="muted small">{clock(r.started_at)}</td>

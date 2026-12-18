@@ -6,6 +6,10 @@
 //                                   TeamView, SinceView, LaunchOpts, ItemAction, ControlAction)
 //   server/src/config.ts           (TeammateConfig, Settings — the desk only reads them)
 //   docs/CONTRACT-REQUESTS.md      (BatchAnswerResult, LoginResult)
+//
+// Not mirrored on purpose: EngineApi/TeamOps (server-internal; the desk reaches
+// the same things over HTTP, e.g. GET /api/items → engine.items()) and the
+// adapters' RunResult (its remote_branch etc. never reach the desk directly).
 
 export type ItemKind = 'change' | 'research' | 'question' | 'hunt' | 'ops' | 'project';
 
@@ -284,8 +288,12 @@ export interface TeammateConfig {
   default_model: string;
   default_effort: string;
   max_parallel: number;
-  bin?: string;
-  env?: Record<string, string>;
+  bin?: string;                   // CLI binary for local adapters
+  env?: Record<string, string>;   // extra non-secret environment for the run
+  permission_args?: string[];     // permission flags for unattended runs ([] = the tool's normal mode)
+  args?: string[];                // other CLI arguments added to every run (e.g. ["--autocompact", "1M"])
+  pass_env?: string[];            // box environment variables passed through to this teammate
+  agent_url?: string;             // Grok cloud agents: link pattern when the API returns none; {id} is replaced
 }
 
 // The desk shows settings read-only; anything beyond these fields is shown as-is.
@@ -305,7 +313,7 @@ export interface Settings {
   max_concurrent_runs: number;
   retry: { same_session_first: boolean; switch_vendor_after: number; give_up_after: number };
   owner_present_minutes: number;
-  grokbot: { enabled: boolean; min_importance: string };
+  grokbot: { enabled: boolean; min_importance: 'notable' | 'needs_owner' | 'alarm' | string };
   alarm: { telegram: boolean; heartbeat_minutes: number };
   github: { enabled: boolean; [k: string]: unknown };
   teammates: TeammateConfig[];
