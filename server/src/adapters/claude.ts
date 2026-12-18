@@ -37,6 +37,9 @@ export class ClaudeStream {
   // Set when the CLI reports that a rate limit turned the request away (epoch ms, or 0 when it gave no time).
   limitRejectedAt: number | null = null;
   result: { text: string; isError: boolean; reason: string; cost: number | null; turns: number | null; denials: string[] } | null = null;
+  // Tool calls started and not yet answered, with when they started. The CLI prints
+  // nothing while a long command or a subagent works, which isn't the same as quiet.
+  pendingTools = new Map<string, number>();
 
   constructor(requestedModel: string, requestedEffort: string, expectedMode: string) {
     this.requestedModel = requestedModel;
@@ -54,11 +57,19 @@ export class ClaudeStream {
       this.ranAs = this.readInit(ev);
       return { session_id: this.sessionId ?? undefined, ran_as: this.ranAs, line: `started on ${this.ranAs.model ?? 'unknown model'}` };
     }
+    if (ev.type === 'user') {
+      const content = (ev.message as Json | undefined)?.content;
+      if (Array.isArray(content)) for (const c of content as Json[]) if (c?.type === 'tool_result' && typeof c.tool_use_id === 'string') this.pendingTools.delete(c.tool_use_id);
+      return null;
+    }
     if (ev.type === 'assistant') {
       const content = ((ev.message as Json | undefined)?.content ?? []) as Json[];
       let out: string | null = null;
       for (const c of content) {
-        if (c.type === 'tool_use') out = oneLine(`${String(c.name)} ${describeInput(c.input)}`);
+        if (c.type === 'tool_use') {
+          if (typeof c.id === 'string') this.pendingTools.set(c.id, Date.now());
+          out = oneLine(`${String(c.name)} ${describeInput(c.input)}`);
+        }
         else if (c.type === 'text' && typeof c.text === 'string' && c.text.trim()) {
           this.lastText = c.text;
           out = oneLine(c.text);
@@ -76,6 +87,7 @@ export class ClaudeStream {
       return null;
     }
     if (ev.type === 'result') {
+      this.pendingTools.clear();
       const denials = Array.isArray(ev.permission_denials) ? (ev.permission_denials as unknown[]).map(denialText) : [];
       const text = typeof ev.result === 'string' ? ev.result : this.lastText;
       const subtype = String(ev.subtype ?? '');
@@ -125,7 +137,18 @@ export class ClaudeStream {
       warnings,
     };
   }
+
+  // Is a tool call still working (started within `maxMs`)?
+  working(now = Date.now(), maxMs = TOOL_ALIVE_MAX_MS): boolean {
+    for (const at of this.pendingTools.values()) if (now - at < maxMs) return true;
+    return false;
+  }
 }
+
+// How long a single tool call may run with no output and still count as working
+// (the longest Bash timeout the example settings allow). Past that, the box's quiet check decides.
+const TOOL_ALIVE_MAX_MS = 2 * 3600_000;
+const ALIVE_EVERY_MS = 60_000;
 
 function denialText(d: unknown): string {
   if (typeof d === 'string') return d;
@@ -219,7 +242,11 @@ export const claudeAdapter: Adapter = {
       },
     });
 
+    // A long command or subagent prints nothing until it ends: say the run is alive meanwhile.
+    const alive = setInterval(() => { if (stream.working()) onProgress({}); }, ALIVE_EVERY_MS);
+    alive.unref();
     const done = proc.done.then((out): RunResult => {
+      clearInterval(alive);
       const r = stream.result;
       const sessionId = stream.sessionId ?? o.resumeSessionId ?? null;
       const base: RunResult = {

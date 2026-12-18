@@ -199,3 +199,14 @@ test('Grok cloud adapter: polls with no change of status still count as signs of
   assert.equal(r.status, 'succeeded');
   assert.ok(calls >= polls, `every poll reports progress (${calls} for ${polls} polls)`);
 });
+
+test('Claude stream: a tool call still working is not quiet, until it answers', async () => {
+  const { ClaudeStream } = await import('../src/adapters/claude.ts');
+  const s = new ClaudeStream('opus', 'high', 'bypassPermissions');
+  assert.equal(s.working(), false);
+  s.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'npm test' } }] } }));
+  assert.equal(s.working(), true, 'a long command prints nothing while it runs');
+  assert.equal(s.working(Date.now() + 3 * 3600_000), false, 'but not forever');
+  s.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] } }));
+  assert.equal(s.working(), false);
+});

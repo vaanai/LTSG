@@ -47,7 +47,7 @@ HQ is a switchboard, not an AI. It's one Node program on your server that holds 
 
 **Warm retries first, then a fresh angle.** A failed check or a failed run goes back to the **same session** with the failure output, so the teammate keeps everything it knew. After 2 failures (`retry.switch_vendor_after`) the item goes once to the **other vendor's strongest model** at high effort or more, starting fresh. If there's no other vendor, the same teammate tries again one effort step higher. After 4 (`retry.give_up_after`) it stops and says plainly what went wrong last. Never a weaker model.
 
-**A teammate goes quiet.** No output for 20 minutes (`stall_minutes`) raises an alarm, stops that run, and continues it in the same session. Quiet twice, it goes to the other vendor. Quiet a third time, it waits for you.
+**A teammate goes quiet.** No output for 20 minutes (`stall_minutes`) raises an alarm, stops that run, and continues it in the same session. Quiet twice, it goes to the other vendor. Quiet a third time, it waits for you. Claude Code prints nothing while a long command or a subagent works, so a tool call still under way counts as output (for up to 2 hours per call); the wall clock is the guard past that.
 
 **A usage limit.** A run that stops at a vendor's usage or rate limit didn't fail on its merits. Its work waits for the reset, on the same teammate and model, and continues warm. Everyone else keeps going. You get one line per limit window. Limit stops don't count against the record.
 
