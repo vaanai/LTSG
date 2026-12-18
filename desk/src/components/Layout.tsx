@@ -7,6 +7,7 @@ import { api, errorText } from '../api/client';
 import { useLive } from '../live/store';
 import { money } from '../lib/format';
 import { CMD_K, hasModifier, isTyping } from '../lib/keys';
+import { getTheme, setTheme, type Theme } from '../lib/theme';
 import { useUi } from '../lib/ui';
 import { Kbd } from './bits';
 import { CommandBar } from './CommandBar';
@@ -125,6 +126,7 @@ export function Layout() {
             <NavLink to="/team" onClick={() => setMoreOpen(false)}>Team</NavLink>
             <NavLink to="/runs" onClick={() => setMoreOpen(false)}>Runs</NavLink>
             <NavLink to="/settings" onClick={() => setMoreOpen(false)}>Settings</NavLink>
+            <ThemeRow />
             <button onClick={() => { setMoreOpen(false); setHelpOpen(true); }}>Keyboard</button>
           </div>
         </div>
@@ -147,6 +149,18 @@ export function Layout() {
         ))}
       </div>
     </div>
+  );
+}
+
+// Light → dark → match the device, one tap at a time (Settings has all three side by side).
+function ThemeRow() {
+  const [theme, set] = useState<Theme>(getTheme);
+  const next: Record<Theme, Theme> = { system: 'light', light: 'dark', dark: 'system' };
+  const label: Record<Theme, string> = { system: 'matches the device', light: 'light', dark: 'dark' };
+  return (
+    <button onClick={() => { const t = next[theme]; setTheme(t); set(t); }} aria-label={`Theme: ${label[theme]}. Tap to change.`}>
+      Theme <span className="muted">· {label[theme]}</span>
+    </button>
   );
 }
 
