@@ -1,6 +1,6 @@
 // Backups of the box's memory (hq.db). Once a day at a set time the box copies
-// it with SQLite's own online backup (VACUUM INTO where Node has no backup()),
-// so the copy is consistent while the box keeps writing. The copy is written
+// it with SQLite's VACUUM INTO, so the copy is consistent while the box keeps
+// writing. The copy is written
 // under a temporary name, checked, then renamed, so a file named hq-*.db is
 // always a whole one. The newest `keep` are kept.
 import * as sqlite from 'node:sqlite';
@@ -19,9 +19,11 @@ export async function backupDb(db: DatabaseSync, dir: string, name: string, keep
   const final = join(dir, name);
   const tmp = join(dir, `.${name}.partial`);
   rmSync(tmp, { force: true });
-  const copy = (sqlite as unknown as { backup?: (db: DatabaseSync, path: string) => Promise<number> }).backup;
-  if (typeof copy === 'function') await copy(db, tmp);
-  else db.prepare('VACUUM INTO ?').run(tmp);
+  // VACUUM INTO reads through the box's own connection, so it sees every committed
+  // write (the write-ahead log included) and makes a compact copy in one step. hq.db
+  // is small, so the short pause is cheaper than a copy stepped on another thread
+  // while the box keeps writing on this connection.
+  db.prepare('VACUUM INTO ?').run(tmp);
   try { chmodSync(tmp, 0o600); } catch { /* fine */ }
   // A copy that can't be opened and read is no backup. It's also made one plain file
   // (no write-ahead log beside it), so restoring is copying one file.

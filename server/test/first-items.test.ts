@@ -63,6 +63,8 @@ before(() => {
     reviewer: { teammate: 'mock', model: 'mock', effort: 'high', money_model: 'mock', money_effort: 'xhigh' },
     plan_autostart_seconds: 3600,
     teammates: [mock],
+    // Off until the backup test turns it on, so the first night's copy isn't taken before there's anything in it.
+    backup: { ...DEFAULT_SETTINGS.backup, enabled: false },
   };
   const secrets: Secrets = {
     ownerToken: null, grokbotWebhookUrl: null, grokbotToken: null, grokApiKey: null, grokApiBase: 'http://grok.invalid',
