@@ -24,6 +24,7 @@ export function ItemPage() {
   const [detail, setDetail] = useState<ItemDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [liveLines, setLiveLines] = useState<HqEvent[]>([]);
+  const { toast } = useUi();
   const timer = useRef<number | undefined>(undefined);
   const now = useNow(5_000);
 
@@ -112,6 +113,7 @@ export function ItemPage() {
       {limitRun && !['done', 'cancelled', 'undone'].includes(item.state) && (
         <div className="banner banner-limit" role="status">
           <span><b>Resting until a usage limit resets.</b> {limitText(limitRun.error) || 'The vendor limit was reached.'} Nothing failed; the box picks it up again by itself.</span>
+          <button className="btn btn-small" onClick={() => { void api.itemAction(item.id, 'retry').then(() => { toast('Trying now', 'good'); void load(); }, err => toast(errorText(err), 'bad')); }} title="If the limit is still there, it simply waits again">Try now</button>
         </div>
       )}
 

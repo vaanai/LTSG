@@ -325,6 +325,20 @@ test('a usage limit holds that teammate\'s work until the reset, on the same mod
   }
 });
 
+test('a retry on limit-held work is his call to try now', async () => {
+  process.env.HQ_MOCK_LIMIT_RESET_MS = '600000';
+  try {
+    const a = engine.launch({ project_id: 'demo', teammate: 'mock', model: 'mock', effort: 'high', title: 'Held a long time', body: 'mock:limit mock:question', kind: 'research' });
+    await waitFor('held', () => !!hq.store.getKv('limit:mock') && state(a.id) === 'queued');
+    engine.itemAction(a.id, 'retry');
+    await waitFor('runs now instead of in ten minutes', () => state(a.id) === 'done');
+    assert.equal(hq.store.getKv('limit:mock'), '');
+    assert.ok(hq.store.listEvents({ limit: 1000 }).some(e => e.type === 'limit.reset' && e.actor === 'owner'));
+  } finally {
+    delete process.env.HQ_MOCK_LIMIT_RESET_MS;
+  }
+});
+
 test('code work for a project whose repo is missing waits, said once, instead of becoming an answer', async () => {
   hq.store.upsertProject({ id: 'gone', name: 'Gone', repo_path: join(dir, 'no-such-repo'), default_branch: 'main', checks: [], merge: 'owner' });
   const item = engine.launch({ project_id: 'gone', teammate: 'mock', model: 'mock', effort: 'high', title: 'Change it', body: 'do it' });

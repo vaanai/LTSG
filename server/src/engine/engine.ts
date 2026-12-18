@@ -1468,6 +1468,13 @@ export class Engine implements EngineApi {
         // He may have just signed the tool in: try now rather than at the next check.
         const lt = teammate(this.hq.settings, this.getNext(item.id)?.teammate ?? item.teammate);
         if (lt && loginHold(this.hq, lt.id)) this.clearLogin(lt, 'owner');
+        // A retry on work held by a usage limit is his call to try now: if the limit is still
+        // real, the next run meets it again and the hold comes back on its own.
+        if (lt && heldUntil(this.hq, lt.id)) {
+          const who = limitOwner(lt, lt.id);
+          for (const x of this.hq.settings.teammates) if (limitOwner(x, x.id) === who) this.hq.store.setKv(`limit:${x.id}`, '');
+          this.hq.bus.emit({ type: 'limit.reset', importance: 'info', actor: 'owner', summary: `Trying ${who} now instead of waiting for its limit to reset`, data: { teammates: [lt.id], early: true } });
+        }
         this.set(item.id, { failures: 0 });
         this.hq.store.setKv(`switched:${item.id}`, '');
         this.hq.store.setKv(`stalls:${item.id}`, '0');
