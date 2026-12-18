@@ -136,6 +136,8 @@ export class Engine implements EngineApi {
     for (const r of left) store.updateRun(r.id, { status: 'failed', error: 'box restarted', ended_at: new Date().toISOString() });
     for (const item of store.listItems({ states: ['planning', 'running', 'checking'], limit: 5000 })) {
       if (item.state === 'planning') { store.updateItem(item.id, { state: 'new' }); continue; }
+      // A split item "runs" while its pieces do; it has no run of its own to pick up.
+      if (item.state === 'running' && this.isSplit(item)) { this.updateParent(item.id); continue; }
       const pullRun = store.listRuns({ item_id: item.id, statuses: ['running'], limit: 1 })[0];
       if (pullRun?.adapter === 'pull') continue; // a pull teammate still has it
       if (item.state === 'checking') {
@@ -199,6 +201,11 @@ export class Engine implements EngineApi {
   }
 
   private set(id: number, patch: Partial<Item>): Item { return this.hq.store.updateItem(id, patch); }
+
+  // An item whose plan became child items: its pieces do the work.
+  private isSplit(item: Item): boolean {
+    return (item.plan?.pieces.length ?? 0) > 1 && this.hq.store.listItems({ parent_id: item.id, limit: 1 }).length > 0;
+  }
 
   private piece(item: Item): Piece | null { return (item.plan?.pieces?.[0] as Piece | undefined) ?? null; }
 
@@ -550,17 +557,16 @@ export class Engine implements EngineApi {
     let cwd: string | null = null;
     if (branchWork) {
       if (!item.worktree || !existsSync(item.worktree)) {
-        const branch = item.branch ?? git.branchFor(item.id, item.title);
-        const wt = this.worktreeBase(item);
-        const out = await git.ensureWorktree(project.repo_path!, wt, project.default_branch, { branch });
+        const branch = item.branch ?? await git.freeBranch(project.repo_path!, git.branchFor(item.id, item.title));
+        const out = await git.ensureWorktree(project.repo_path!, this.worktreeBase(item), project.default_branch, { branch });
         if (!out.ok) throw new Error(`could not make a worktree: ${out.stderr.trim()}`);
-        item = this.set(itemId, { branch, worktree: wt });
+        item = this.set(itemId, { branch, worktree: out.path });
       }
       cwd = item.worktree;
     } else if (git.isRepo(project.repo_path)) {
       const wt = `${this.worktreeBase(item)}-read`;
       const out = await git.ensureWorktree(project.repo_path!, wt, project.default_branch, { detach: true });
-      cwd = out.ok ? wt : project.repo_path;
+      cwd = out.ok ? out.path : project.repo_path;
     } else {
       cwd = join(settings.data_dir, 'scratch', String(item.id));
       mkdirSync(cwd, { recursive: true });
@@ -617,10 +623,10 @@ export class Engine implements EngineApi {
       const t = k % 2 === 1 && other ? other : first;
       const model = t.id === first.id ? item.model ?? t.default_model : t.models[0] ?? t.default_model;
       const effort = t.id === first.id ? item.effort ?? t.default_effort : atLeast(item.effort, 'high');
-      const wt = `${this.worktreeBase(item)}-a${k + 1}`;
-      const branch = `${baseBranch}-a${k + 1}`;
-      const out = await git.ensureWorktree(project.repo_path!, wt, project.default_branch, { branch });
+      const branch = await git.freeBranch(project.repo_path!, `${baseBranch}-a${k + 1}`);
+      const out = await git.ensureWorktree(project.repo_path!, `${this.worktreeBase(item)}-a${k + 1}`, project.default_branch, { branch });
       if (!out.ok) { this.boxProblem(item, `making attempt ${k + 1}'s worktree`, out.stderr); continue; }
+      const wt = out.path;
       const adapter = this.runner.adapterFor(t);
       if (!adapter) continue;
       const prompt = contextPack({
@@ -948,9 +954,24 @@ export class Engine implements EngineApi {
     if (!item.branch || !git.isRepo(project.repo_path)) throw new EngineError(409, `#${itemId} has no branch to merge`);
     // A branch with nothing new would "merge" as a no-op, and its undo would revert someone else's commit.
     const ahead = await git.commitsAhead(project.repo_path, project.default_branch, item.branch);
-    const out: git.MergeOutcome = ahead > 0
-      ? await git.merge(project.repo_path, item.branch, project.default_branch, `Merge #${item.id}: ${item.title} (hq)`)
-      : { ok: false, conflict: false, error: `${item.branch} has nothing that isn't already on ${project.default_branch}` };
+    let out: git.MergeOutcome;
+    if (ahead > 0) out = await git.merge(project.repo_path, item.branch, project.default_branch, `Merge #${item.id}: ${item.title} (hq)`);
+    else {
+      // Already on the default branch: merged by hand, or the box stopped between its merge and
+      // writing it down. Either way it's done; a card that can only fail would wedge it.
+      // Only when a merge commit shows it landed: a branch that never had commits looks the same otherwise.
+      const landed = await git.landedMerge(project.repo_path, item.branch, project.default_branch);
+      if (landed?.sha) {
+        this.withdrawCards(itemId);
+        const h = this.lastWorkRun(itemId, true)?.handoff;
+        item = this.set(itemId, { state: 'done', merge_sha: landed.sha, result: h?.did ?? item.result ?? 'Merged.' });
+        this.emit(item, 'item.merged', `#${item.id} was already on ${project.default_branch}: ${item.title}`, 'notable', { sha: landed.sha, via: 'already' });
+        if (item.worktree) { await git.removeWorktree(project.repo_path, item.worktree); this.set(itemId, { worktree: null }); }
+        this.updateParent(item.parent_id);
+        return;
+      }
+      out = { ok: false, conflict: false, error: `${item.branch} has nothing that isn't already on ${project.default_branch}` };
+    }
     if (!out.ok) {
       if (out.conflict) {
         this.emit(item, 'item.merge_conflict', `#${item.id} doesn't merge cleanly: ${out.error}`, 'notable');
@@ -1231,6 +1252,11 @@ export class Engine implements EngineApi {
         if (!item.branch || !git.isRepo(project?.repo_path)) {
           this.set(item.id, { state: 'stuck' });
           this.emit(item, 'item.stuck', `#${item.id} was ready to merge but its branch is gone; it waits for you`, 'notable');
+          continue;
+        }
+        // Never asked about it: the box was merging it by itself (merge on green) when it stopped.
+        if (!lastMerge && project?.merge === 'auto') {
+          void this.doMerge(item.id, 'box').catch(err => this.boxProblem(item, 'merging', err));
           continue;
         }
         const h = this.lastWorkRun(item.id, true)?.handoff;

@@ -55,21 +55,46 @@ async function hasIdentity(cwd: string): Promise<boolean> {
   return (await git(cwd, ['config', 'user.email'])).stdout.trim() !== '';
 }
 
+// The first free branch name: `name`, else `name-2`, `name-3`… Item ids start
+// again with a fresh data folder, so an old hq/1-… branch may already be there,
+// and new work must never pick up someone's old commits.
+export async function freeBranch(repo: string, name: string): Promise<string> {
+  for (let n = 1; n < 1000; n++) {
+    const b = n === 1 ? name : `${name}-${n}`;
+    if (!(await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${b}`])).ok) return b;
+  }
+  return `${name}-${Date.now()}`;
+}
+
 // Creates (or reuses) a worktree. With a branch, work lands on that branch;
-// with detach, it's a read-only snapshot for research.
-export async function ensureWorktree(repo: string, path: string, base: string, opt: { branch?: string; detach?: boolean }): Promise<GitOut> {
-  if (existsSync(join(path, '.git'))) return { ok: true, stdout: '', stderr: '', code: 0 };
+// with detach, it's a read-only snapshot for research. `path` in the answer is
+// where it really is: a folder already holding a worktree on another branch (left
+// by an older data folder) is never reused or deleted; a fresh one goes next to it.
+export async function ensureWorktree(repo: string, path: string, base: string, opt: { branch?: string; detach?: boolean }): Promise<GitOut & { path: string }> {
   return withRepo(repo, async () => {
-    mkdirSync(dirname(path), { recursive: true });
+    let at = path;
+    for (let n = 2; existsSync(at); n++) {
+      if (existsSync(join(at, '.git'))) {
+        if (opt.detach) {
+          // A snapshot is read at today's base, not wherever an older run left it.
+          await git(at, ['checkout', '-q', '--detach', base]);
+          return { ok: true, stdout: '', stderr: '', code: 0, path: at };
+        }
+        const head = await git(at, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+        if (head.ok && head.stdout.trim() === opt.branch) return { ok: true, stdout: '', stderr: '', code: 0, path: at };
+      }
+      at = `${path}-${n}`;
+    }
+    mkdirSync(dirname(at), { recursive: true });
     await git(repo, ['worktree', 'prune']);
     let out: GitOut;
-    if (opt.detach) out = await git(repo, ['worktree', 'add', '--detach', path, base]);
+    if (opt.detach) out = await git(repo, ['worktree', 'add', '--detach', at, base]);
     else {
       const exists = (await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${opt.branch}`])).ok;
-      out = exists ? await git(repo, ['worktree', 'add', path, opt.branch!]) : await git(repo, ['worktree', 'add', '-b', opt.branch!, path, base]);
+      out = exists ? await git(repo, ['worktree', 'add', at, opt.branch!]) : await git(repo, ['worktree', 'add', '-b', opt.branch!, at, base]);
     }
-    if (out.ok) linkDependencies(repo, path);
-    return out;
+    if (out.ok) linkDependencies(repo, at);
+    return { ...out, path: at };
   });
 }
 
@@ -173,6 +198,19 @@ export function merge(repo: string, branch: string, base: string, message: strin
     }
     return { ok: true, sha: (await git(repo, ['rev-parse', 'HEAD'])).stdout.trim() };
   });
+}
+
+// The merge commit on `base` that brought `branch` in, when its commits are
+// already there (merged by hand, or by the box just before it stopped). Null when
+// the branch is gone, isn't on base, or came in without a merge commit (then it
+// can't be told apart from a branch that never had commits of its own).
+export async function landedMerge(repo: string, branch: string, base: string): Promise<{ sha: string } | null> {
+  const tip = (await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`])).stdout.trim();
+  if (!tip) return null;
+  if (!(await git(repo, ['merge-base', '--is-ancestor', tip, base])).ok) return null;
+  const merges = (await git(repo, ['rev-list', '--merges', '--parents', '--reverse', `${tip}..${base}`])).stdout.split('\n').filter(Boolean);
+  const m = merges.find(l => l.split(' ').slice(2).includes(tip));
+  return m ? { sha: m.split(' ')[0] } : null;
 }
 
 // `onSha` hears which commit is about to go out, before it does, so the box can
