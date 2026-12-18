@@ -8,7 +8,7 @@ The shortest path from nothing to a working desk on your phone, then real teamma
 2. **Install Node 22.18 or newer, git and Tailscale** on it, system-wide ([A1](#a1-what-you-need)).
 3. **Clone and install:**
    ```sh
-   git clone <your LTSG repo URL> ~/LTSG
+   git clone https://github.com/vaanai/LTSG.git ~/LTSG   # private: use your usual GitHub login on that box
    bash ~/LTSG/deploy/install.sh
    ```
    This makes the `hq` user, clones to `/srv/hq/app` and `/srv/hq/repo`, builds the desk, and writes `.env` with a fresh login token ([A2–A5](#a2-a-user-of-its-own)).
@@ -56,7 +56,7 @@ sudo useradd --create-home --home-dir /home/hq --shell /bin/bash --user-group hq
 sudo mkdir -p /srv/hq && sudo chown hq:hq /srv/hq && sudo chmod 750 /srv/hq
 ```
 
-**Why it matters:** the builder runs Claude Code with approvals off (`--dangerously-skip-permissions`). Claude Code refuses to do that as root, and it shouldn't anyway. A plain user with nothing else on it means a teammate can only touch what `hq` can touch: its own folders and its own logins. Don't give `hq` sudo, and don't put other secrets in its home.
+**Why it matters:** the builder runs Claude Code with approvals off (`--dangerously-skip-permissions`). Claude Code refuses to do that as root, and it shouldn't anyway. A plain user with nothing else on it means a teammate can only touch what `hq` can touch: its own folders and its own logins. Don't give `hq` general sudo (the optional runner in "The runner" adds one narrow rule, nothing more), and don't put other secrets in its home.
 
 ### A3. Clone it twice
 
