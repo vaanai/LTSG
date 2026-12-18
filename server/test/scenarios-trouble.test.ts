@@ -9,7 +9,7 @@
 //    runs them first, and when they fail, merging is his explicit choice
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { renameSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startBox, makeRepo, guardPath, sh, waitFor, tempDir, cleanup } from './helpers/scenario.ts';
 import type { Box } from './helpers/scenario.ts';
@@ -178,4 +178,72 @@ test('unverified work: Merge runs the checks first; when they fail it stays put 
   await c.answer(card.id, 'merge_anyway');
   await c.waitState(bad, 'done');
   assert.ok(sh(strict, 'log', '--merges', '--format=%s').includes(`Merge #${bad}:`));
+});
+
+test('an undo that can\'t apply cleanly says so, leaves main clean, and can be tried again', async () => {
+  const c = box.client;
+  const clash = makeRepo(dir, 'undo-clash').repo; // no union: neighbouring lines in MOCK_NOTES.md clash on revert
+  assert.equal((await c.ok('POST', '/api/projects', { id: 'undoclash', name: 'Undo clash', repo_path: clash, checks: ['test -f MOCK_NOTES.md'] })).project.id, 'undoclash');
+  const a = await c.launch({ project_id: 'undoclash', title: 'Older change', body: 'add a note' });
+  await c.answer((await c.waitCard(a, 'merge')).id, 'merge');
+  await c.waitState(a, 'done');
+  const b = await c.launch({ project_id: 'undoclash', title: 'Newer change on top', body: 'add a note' });
+  await c.answer((await c.waitCard(b, 'merge')).id, 'merge');
+  await c.waitState(b, 'done');
+  const head = sh(clash, 'rev-parse', 'main').trim();
+
+  // Undo the older one: its line now has a neighbour from the newer merge.
+  await c.ok('POST', `/api/items/${a}/action`, { action: 'undo' });
+  const problem = await waitFor('the box to say the undo failed', async () => (await events(a)).find(e => e.type === 'box.problem'));
+  assert.equal(problem.importance, 'alarm');
+  assert.match(problem.summary, /undoing the merge/);
+  assert.equal(await c.stateOf(a), 'done', 'not marked undone when it wasn\'t');
+  assert.equal(sh(clash, 'rev-parse', 'main').trim(), head, 'main untouched');
+  assert.equal(sh(clash, 'status', '--porcelain').trim(), '', 'no half-done revert left behind');
+  // Not wedged: he can undo the newer one, then the older one.
+  await c.ok('POST', `/api/items/${b}/action`, { action: 'undo' });
+  await c.waitState(b, 'undone');
+  await c.ok('POST', `/api/items/${a}/action`, { action: 'undo' });
+  await c.waitState(a, 'undone');
+});
+
+// Found by this scenario: after an undo, the item's branch is still "merged" as far
+// as git is concerned (the revert doesn't change that), so merging it again only
+// brings the new commits. A Retry on an undone item (the desk offers one) carries on
+// warm on that branch: the re-merge conflicts with the revert (here, and the
+// practice teammate can't resolve it, so it gives up), or where it does merge, the
+// original change silently stays reverted while the item says done. A fix would
+// re-apply the change on a fresh branch (revert the revert) before the retry.
+test('Retry after Undo brings the whole change back when it merges again', {
+  todo: 'Retry on an undone item reuses its already-merged branch: the re-merge conflicts with the revert or drops the original change (engine.ts itemAction retry)',
+}, async () => {
+  const c = box.client;
+  // Its own repo without the union merge driver, with the notes file already on main.
+  const redo = makeRepo(dir, 'redo').repo;
+  writeFileSync(join(redo, 'MOCK_NOTES.md'), '# notes\n');
+  sh(redo, 'add', 'MOCK_NOTES.md');
+  sh(redo, 'commit', '-q', '-m', 'notes');
+  await c.ok('POST', '/api/projects', { id: 'redo', name: 'Redo', repo_path: redo, checks: ['test -f MOCK_NOTES.md'] });
+  const id = await c.launch({ project_id: 'redo', title: 'Undo then redo', body: 'add a note' });
+  await c.answer((await c.waitCard(id, 'merge')).id, 'merge');
+  await c.waitState(id, 'done');
+  const notes = (): string => sh(redo, 'show', 'main:MOCK_NOTES.md');
+  const original = notes().split('\n').find(l => l.startsWith(`- #${id} `))!;
+  assert.ok(original);
+  await c.ok('POST', `/api/items/${id}/action`, { action: 'undo' });
+  await c.waitState(id, 'undone');
+  assert.ok(!notes().includes(original));
+
+  await c.ok('POST', `/api/items/${id}/action`, { action: 'retry', note: 'bring it back' });
+  // He merges whatever comes back, as many times as it asks.
+  await waitFor(`#${id} to land or give up`, async () => {
+    const d = await c.item(id);
+    if (['done', 'failed'].includes(d.item.state)) return true;
+    const card = (d.decisions ?? []).find((x: any) => x.kind === 'merge' && x.status === 'open');
+    if (card) await c.answer(card.id, 'merge');
+    return false;
+  }, 15_000, 50);
+  const ev = (await events(id)).filter(e => e.type === 'item.merge_conflict').map(e => e.summary);
+  assert.equal(await c.stateOf(id), 'done', `merged again (instead: ${ev[0] ?? 'no conflict'})`);
+  assert.ok(notes().includes(original), 'the original change is back on main');
 });
