@@ -48,6 +48,7 @@ something to show. Item #58 rests on a Claude usage limit; #59 has a 65-file dif
 npm --prefix desk run demo         # builds desk/dist-demo and serves it → http://localhost:7421
 npm --prefix desk run demo -- --host   # same, reachable from your phone on the same network
 npm --prefix desk run build:demo   # just the build: put desk/dist-demo on any static host
+npm --prefix desk run dev -- --mode demo   # the Vite dev server on the in-page box (hot reload, no mock server)
 ```
 
 The demo build runs the same fake box as the mock server *inside the page*

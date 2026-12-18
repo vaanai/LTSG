@@ -6,7 +6,7 @@
 import { useId } from 'react';
 
 export function Logo({ size = 24, title = 'LTSG' }: { size?: number; title?: string }) {
-  const mask = `ltsg-cut-${useId().replace(/:/g, '')}`;
+  const mask = `ltsg-cut-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" role="img" aria-label={title || undefined} aria-hidden={title ? undefined : true} className="logo">
       <mask id={mask}>
