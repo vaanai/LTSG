@@ -1,0 +1,22 @@
+{
+  "name": "hq",
+  "version": "0.1.0",
+  "private": true,
+  "description": "HQ: the switchboard and desk for Vaan's AI company",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/src/main.ts",
+    "dev": "node --watch --disable-warning=ExperimentalWarning server/src/main.ts",
+    "test": "node --disable-warning=ExperimentalWarning --test server/test/*.test.ts",
+    "typecheck": "tsc -p server --noEmit",
+    "desk:dev": "npm --prefix desk run dev",
+    "desk:build": "npm --prefix desk run build",
+    "build": "npm --prefix desk install && npm --prefix desk run build"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

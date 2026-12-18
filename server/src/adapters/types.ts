@@ -1,0 +1,75 @@
+// How the box talks to a teammate. Each vendor gets one adapter. The engine
+// never cares which vendor it is: it starts a run, watches progress, and gets
+// a result with proof of what actually ran.
+import type { Item, Project, Run, RanAs, Handoff, RunStatus, Wheel } from '../types.ts';
+import type { TeammateConfig } from '../config.ts';
+
+export interface StartOpts {
+  run: Run;
+  item: Item;
+  project: Project;
+  teammate: TeammateConfig;
+  prompt: string;            // the brief + context pack
+  system: string;            // how this company works, appended to the tool's own system prompt
+  cwd: string | null;        // worktree for code work, null for research
+  model: string;             // pinned; never left to the tool's default
+  effort: string;            // pinned
+  resumeSessionId?: string;  // warm retry: continue the same session
+  mcpConfigPath?: string;    // gives the teammate the team tools (file follow-ups, ask the owner, notes)
+  logPath: string;           // raw output goes here, always
+  wallClockMs: number;       // runaway guard
+}
+
+export interface Progress {
+  session_id?: string;
+  ran_as?: RanAs;
+  line?: string;             // a short human line for the desk ("editing server/src/x.ts")
+  wheel?: Wheel;
+}
+
+export interface RunResult {
+  status: RunStatus;         // succeeded | failed | unverified | cancelled | timeout
+  session_id: string | null;
+  ran_as: RanAs | null;
+  cost_usd: number | null;
+  turns: number | null;
+  denials: string[];         // any refused step makes the run "unverified", never "succeeded"
+  result_text: string | null;
+  handoff: Handoff | null;
+  error: string | null;
+  wheel: Wheel | null;
+}
+
+export interface RunHandle {
+  pid?: number;
+  cancel(): void;
+  done: Promise<RunResult>;
+}
+
+export interface Adapter {
+  id: string;
+  start(opts: StartOpts, onProgress: (p: Progress) => void): RunHandle;
+}
+
+// Teammates end with a fenced ```handoff JSON block. This pulls it out of any text.
+export function parseHandoff(text: string | null | undefined): Handoff | null {
+  if (!text) return null;
+  const m = text.match(/```handoff\s*([\s\S]*?)```/) ?? text.match(/```json\s*(\{[\s\S]*?"did"[\s\S]*?\})\s*```/);
+  if (!m) return null;
+  try {
+    const h = JSON.parse(m[1]);
+    return {
+      did: String(h.did ?? ''),
+      evidence: String(h.evidence ?? ''),
+      not_done: String(h.not_done ?? ''),
+      unsure: String(h.unsure ?? ''),
+      next: String(h.next ?? ''),
+      review_wanted: Boolean(h.review_wanted),
+      review_reason: h.review_reason ? String(h.review_reason) : undefined,
+      follow_ups: Array.isArray(h.follow_ups) ? h.follow_ups : undefined,
+      lesson: h.lesson ? String(h.lesson) : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
