@@ -9,7 +9,8 @@ export type Listener = (e: HqEvent) => void | Promise<void>;
 
 export class Bus {
   private listeners = new Set<Listener>();
-  constructor(private store: Store) {}
+  private store: Store;
+  constructor(store: Store) { this.store = store; }
   on(fn: Listener): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   emit(e: {
     type: string; summary: string; actor?: string; importance?: Importance;

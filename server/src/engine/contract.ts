@@ -122,6 +122,7 @@ export interface EngineApi {
   answer(decision_id: number, key: string, note: string | null, via: 'desk' | 'grokbot' | 'api' | 'timer'): Decision;
   itemAction(item_id: number, action: ItemAction, note?: string | null): Item;
   board(): Board;
+  items(f: { project_id?: string; states?: string[]; limit?: number }): ItemSummary[];
   itemDetail(item_id: number): ItemDetail;
   diff(item_id: number): string;
   team(): TeamView;

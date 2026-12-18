@@ -1,0 +1,70 @@
+{
+  "$comment": "Copy to hq.settings.json and edit. Numbers and choices only: secrets go in .env (see .env.example). Every value here is a starting point the team can propose changing.",
+  "owner_name": "Vaan",
+  "timezone": "America/Los_Angeles",
+  "port": 7420,
+  "host": "127.0.0.1",
+  "public_url": "http://localhost:7420",
+  "data_dir": "data",
+  "planner": { "teammate": "claude", "model": "opus", "effort": "high" },
+  "reviewer": { "teammate": "claude", "model": "sonnet", "effort": "high", "money_model": "opus", "money_effort": "xhigh" },
+  "plan_autostart_seconds": 120,
+  "merge_card_timeout_minutes": 0,
+  "stall_minutes": 20,
+  "run_wall_clock_minutes": 180,
+  "max_concurrent_runs": 6,
+  "retry": { "same_session_first": true, "switch_vendor_after": 2, "give_up_after": 4 },
+  "owner_present_minutes": 5,
+  "grokbot": { "enabled": true, "min_importance": "notable" },
+  "alarm": { "telegram": true, "heartbeat_minutes": 10 },
+  "github": { "enabled": false, "bot_login": "", "label": "hq", "repos": {} },
+  "teammates": [
+    {
+      "id": "claude", "name": "Claude Code", "adapter": "claude", "enabled": true, "vendor": "anthropic",
+      "good_at": "Hard work: architecture, tricky bugs, tests that define done, planning, careful reviews, research with the web",
+      "models": ["fable", "opus", "sonnet", "haiku"], "default_model": "opus", "default_effort": "high",
+      "max_parallel": 4, "bin": "claude",
+      "env": {
+        "BASH_DEFAULT_TIMEOUT_MS": "1800000",
+        "BASH_MAX_TIMEOUT_MS": "7200000",
+        "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
+        "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS": "1800000",
+        "CLAUDE_CODE_RETRY_WATCHDOG": "1"
+      }
+    },
+    {
+      "id": "grok-cli", "name": "Grok Build (on the box)", "adapter": "grok-cli", "enabled": false, "vendor": "xai",
+      "good_at": "Breadth: UI, refactors, bulk tests, parallel attempts; spends the Grok pool before it resets on the 20th",
+      "models": ["grok-4.7", "composer-2.5"], "default_model": "grok-4.7", "default_effort": "high",
+      "max_parallel": 3, "bin": "grok"
+    },
+    {
+      "id": "grok-cloud", "name": "Grok Build (cloud agent)", "adapter": "grok-cloud", "enabled": false, "vendor": "xai",
+      "good_at": "Breadth work that benefits from its own desktop and browser: UI with screenshots, parallel attempts",
+      "models": ["grok-4.7", "composer-2.5"], "default_model": "grok-4.7", "default_effort": "high",
+      "max_parallel": 4
+    },
+    {
+      "id": "duet", "name": "Duet", "adapter": "pull", "enabled": true, "vendor": "anthropic",
+      "good_at": "Research, long writing, answering questions left for later, weekly tidy; picks work up through the team tools on its own schedule",
+      "models": ["opus"], "default_model": "opus", "default_effort": "high", "max_parallel": 2
+    },
+    {
+      "id": "muse", "name": "Muse", "adapter": "pull", "enabled": false, "vendor": "other",
+      "good_at": "The outside world: tester outreach, store and competitor watch, outside research; notices stuck or unowned work",
+      "models": ["muse"], "default_model": "muse", "default_effort": "high", "max_parallel": 2
+    },
+    {
+      "id": "mock", "name": "Practice teammate", "adapter": "mock", "enabled": false, "vendor": "other",
+      "good_at": "Offline practice runs for trying the desk without spending anything",
+      "models": ["mock"], "default_model": "mock", "default_effort": "high", "max_parallel": 4
+    }
+  ],
+  "projects": [
+    {
+      "id": "hq", "name": "HQ (this tool)", "repo_path": "/srv/hq/repo", "remote": "origin", "default_branch": "main",
+      "checks": ["npm run typecheck", "npm test"], "merge": "owner",
+      "brief": "The company's own desk and switchboard. Make it the best way to run a team of AI teammates: fluid, fast, full strength, and pleasant to use."
+    }
+  ]
+}
