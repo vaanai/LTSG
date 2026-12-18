@@ -84,12 +84,20 @@ before(() => {
   sh(two, 'worktree', 'add', '-q', '-b', 'hq/2-old', join(dir, 'data', 'worktrees', 'two', '2'), 'main');
   writeFileSync(join(dir, 'data', 'worktrees', 'two', '2', 'WIP.txt'), 'uncommitted old work\n');
   makeRepo('auto');
+  // A project with a remote that someone else also pushes to.
+  const bare = join(dir, 'remote.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  const shared = makeRepo('shared');
+  sh(shared, 'remote', 'add', 'origin', bare);
+  sh(shared, 'push', '-q', 'origin', 'main');
+  repos.bare = bare;
 
   const store = new Store(settings.data_dir);
   hq = { settings, secrets, store, bus: new Bus(store) };
   store.upsertProject({ id: 'one', name: 'One', repo_path: repos.one, default_branch: 'main', checks: ['test -f MOCK_NOTES.md'], merge: 'owner' });
   store.upsertProject({ id: 'two', name: 'Two', repo_path: repos.two, default_branch: 'main', checks: ['test -f MOCK_NOTES.md'], merge: 'owner' });
   store.upsertProject({ id: 'auto', name: 'Auto', repo_path: repos.auto, default_branch: 'main', checks: [], merge: 'auto' });
+  store.upsertProject({ id: 'shared', name: 'Shared', repo_path: repos.shared, remote: 'origin', default_branch: 'main', checks: [], merge: 'owner' });
   engine = new Engine(hq, { tickMs: 200 });
   engine.start();
 });
@@ -146,6 +154,24 @@ test('a branch the owner merged by hand counts as merged, and undo still works',
   engine.itemAction(id, 'undo');
   await waitFor('undone', () => state(id) === 'undone');
   assert.ok(!existsSync(join(repos.one, 'MOCK_NOTES.md')));
+});
+
+test('work pushed from elsewhere is kept: the box catches up before it merges, so its push lands', async () => {
+  const item = engine.launch({ project_id: 'shared', teammate: 'mock', body: 'shared change', title: 'shared change' });
+  const card = await waitFor('ready', () => openCard(item.id, 'merge'));
+  // Meanwhile the owner pushes from his laptop.
+  const laptop = join(dir, 'laptop');
+  execFileSync('git', ['clone', '-q', repos.bare, laptop]);
+  writeFileSync(join(laptop, 'LAPTOP.md'), 'from the laptop\n');
+  sh(laptop, 'add', '.');
+  sh(laptop, '-c', 'user.name=Owner', '-c', 'user.email=owner@example.com', 'commit', '-q', '-m', 'laptop work');
+  sh(laptop, 'push', '-q', 'origin', 'main');
+  engine.answer(card.id, 'merge', null, 'desk');
+  await waitFor('merged', () => state(item.id) === 'done');
+  await waitFor('pushed', () => sh(repos.bare, 'log', '--format=%s', 'main').includes('Merge #'));
+  assert.ok(!hq.store.listEvents({ item_id: item.id }).some(e => e.type === 'push.failed'));
+  assert.ok(existsSync(join(repos.shared, 'LAPTOP.md')), 'the laptop work is in the box\'s checkout');
+  assert.match(sh(repos.bare, 'log', '--format=%s', 'main'), /laptop work/);
 });
 
 test('after a restart, a split item waits for its pieces and an interrupted auto-merge finishes', async () => {

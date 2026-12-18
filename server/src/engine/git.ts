@@ -183,11 +183,14 @@ export type MergeOutcome = { ok: true; sha: string } | { ok: false; conflict: bo
 
 // Merges a branch into the default branch in the main checkout, with a merge
 // commit so it can be undone in one step. A conflict is aborted cleanly.
-export function merge(repo: string, branch: string, base: string, message: string): Promise<MergeOutcome> {
+// With a remote, the default branch first catches up with it (fast-forward only),
+// so work pushed from elsewhere is kept and the push after the merge can land.
+export function merge(repo: string, branch: string, base: string, message: string, remote?: string | null): Promise<MergeOutcome> {
   return withRepo(repo, async () => {
     const cur = (await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim();
     if (cur !== base) return { ok: false, conflict: false, error: `the main checkout at ${repo} is on "${cur}", not "${base}"` };
     const id = (await hasIdentity(repo)) ? [] : IDENTITY;
+    if (remote) await catchUp(repo, remote, base);
     const out = await git(repo, [...id, 'merge', '--no-ff', '--no-edit', '-m', message, branch]);
     if (!out.ok) {
       const files = (await git(repo, ['diff', '--name-only', '--diff-filter=U'])).stdout.trim().split('\n').filter(Boolean);
@@ -213,6 +216,15 @@ export async function landedMerge(repo: string, branch: string, base: string): P
   return m ? { sha: m.split(' ')[0] } : null;
 }
 
+// Fast-forwards the checked-out default branch to the remote's, when the remote
+// is simply ahead. Diverged, offline or a dirty checkout: left as it is (the
+// push afterwards says what's wrong). Call inside the repo's queue.
+async function catchUp(repo: string, remote: string, base: string): Promise<void> {
+  if (!(await git(repo, ['fetch', '--quiet', remote, base], 120_000)).ok) return;
+  if (!(await git(repo, ['merge-base', '--is-ancestor', 'HEAD', 'FETCH_HEAD'])).ok) return;
+  await git(repo, ['merge', '--ff-only', '--quiet', 'FETCH_HEAD']);
+}
+
 // `onSha` hears which commit is about to go out, before it does, so the box can
 // recognise its own push when GitHub reports it.
 export function push(repo: string, remote: string, branch: string, onSha?: (sha: string) => void): Promise<GitOut> {
@@ -224,10 +236,11 @@ export function push(repo: string, remote: string, branch: string, onSha?: (sha:
 }
 
 // Undoes a merge commit with a new commit (history keeps both).
-export function revertMerge(repo: string, sha: string, base: string): Promise<{ ok: boolean; sha?: string; error?: string }> {
+export function revertMerge(repo: string, sha: string, base: string, remote?: string | null): Promise<{ ok: boolean; sha?: string; error?: string }> {
   return withRepo(repo, async () => {
     const cur = (await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim();
     if (cur !== base) return { ok: false, error: `the main checkout is on "${cur}", not "${base}"` };
+    if (remote) await catchUp(repo, remote, base);
     const parents = (await git(repo, ['rev-list', '--parents', '-n', '1', sha])).stdout.trim().split(' ').length - 1;
     const id = (await hasIdentity(repo)) ? [] : IDENTITY;
     const out = await git(repo, [...id, 'revert', '--no-edit', ...(parents > 1 ? ['-m', '1'] : []), sha]);

@@ -955,7 +955,7 @@ export class Engine implements EngineApi {
     // A branch with nothing new would "merge" as a no-op, and its undo would revert someone else's commit.
     const ahead = await git.commitsAhead(project.repo_path, project.default_branch, item.branch);
     let out: git.MergeOutcome;
-    if (ahead > 0) out = await git.merge(project.repo_path, item.branch, project.default_branch, `Merge #${item.id}: ${item.title} (hq)`);
+    if (ahead > 0) out = await git.merge(project.repo_path, item.branch, project.default_branch, `Merge #${item.id}: ${item.title} (hq)`, project.remote);
     else {
       // Already on the default branch: merged by hand, or the box stopped between its merge and
       // writing it down. Either way it's done; a card that can only fail would wedge it.
@@ -1475,7 +1475,7 @@ export class Engine implements EngineApi {
         const project = this.project(item.project_id);
         if (!git.isRepo(project.repo_path)) throw new EngineError(409, `${project.name}'s repo isn't on the box, so the merge can't be undone here`);
         this.undoing.add(item.id);
-        void git.revertMerge(project.repo_path, item.merge_sha, project.default_branch).then(async r => {
+        void git.revertMerge(project.repo_path, item.merge_sha, project.default_branch, project.remote).then(async r => {
           if (!r.ok) { this.boxProblem(item, 'undoing the merge', r.error); return; }
           const it = this.set(item.id, { state: 'undone' });
           this.withdrawCards(item.id);
